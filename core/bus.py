@@ -86,6 +86,14 @@ class CompactionDone:
     tokens_after: int
 
 
+@dataclass(frozen=True)
+class ContextEstimate:
+    """Outbound: local token estimate of restored history, so the meter is not 0 after a restart."""
+
+    user_id: str
+    tokens: int
+
+
 Event = (
     UserMessage
     | Interrupt
@@ -98,6 +106,7 @@ Event = (
     | Logo
     | ServerStatus
     | CompactionDone
+    | ContextEstimate
 )
 
 

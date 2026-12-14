@@ -358,6 +358,17 @@ class TestAsyncMainHistory(unittest.TestCase):
         events = self._run_async_main("terminal", None)
         self.assertFalse(any(isinstance(e, bus_mod.History) for e in events))
 
+    def test_context_estimate_posted_on_resume(self):
+        events = self._run_async_main("terminal", "sess1234")
+        estimates = [e for e in events if isinstance(e, bus_mod.ContextEstimate)]
+        self.assertEqual(len(estimates), 1)
+        self.assertEqual(estimates[0].tokens, main.context_token_count([{"role": "user", "content": "hi"}]))
+        self.assertGreater(estimates[0].tokens, 0)
+
+    def test_no_context_estimate_for_fresh_session(self):
+        events = self._run_async_main("terminal", None)
+        self.assertFalse(any(isinstance(e, bus_mod.ContextEstimate) for e in events))
+
     def test_logo_posted_for_fresh_terminal_session(self):
         events = self._run_async_main("terminal", None)
         logos = [e for e in events if isinstance(e, bus_mod.Logo)]
@@ -544,7 +555,6 @@ class TestErrorReporting(unittest.TestCase):
                  mock.patch.object(main, "CONTEXT_SIZE", 16384), \
                  mock.patch.object(main, "compaction_trigger", lambda s: 100), \
                  mock.patch.object(main, "context_token_count", lambda m: 5000), \
-                 mock.patch.object(main, "approximate_token_count", lambda s: 800), \
                  mock.patch.object(main, "get_user_messages", lambda uid: [{"role": "user"}]), \
                  mock.patch.object(main, "write_conversation", lambda *a: None):
                 await main.handle_message("hi", "http://x", "u1", "sess", "m1")
@@ -554,7 +564,7 @@ class TestErrorReporting(unittest.TestCase):
         idx_turn = next(i for i, e in enumerate(events) if isinstance(e, bus_mod.TurnDone))
         idx_compact = next(i for i, e in enumerate(events) if isinstance(e, bus_mod.CompactionDone))
         self.assertLess(idx_turn, idx_compact)
-        self.assertEqual(events[idx_compact].tokens_after, 800)
+        self.assertEqual(events[idx_compact].tokens_after, 5000)
 
     def test_handle_message_no_compaction_posts_no_done(self):
         b = bus_mod.Bus()

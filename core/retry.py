@@ -31,6 +31,11 @@ def _is_client_error(e: BaseException) -> bool:
     return False
 
 
+def _is_permanent(e: BaseException) -> bool:
+    """True when the raiser marked the failure deterministic (``retryable = False``); retrying repeats it."""
+    return getattr(e, "retryable", True) is False
+
+
 def _fibonacci_delays(max_retries: int, base_delay: float) -> list[float]:
     a, b = base_delay, base_delay
     delays = []
@@ -45,9 +50,11 @@ def retry_fibonacci(max_retries: int = 10, base_delay: float = 1.0):
 
     Apply only to functions that are a single HTTP request; do not wrap tool execution or
     orchestration. 4xx responses (urllib HTTPError / HttpError with a 400-499 status) are
-    definitive client errors and raise immediately without retrying. After max_retries failed
-    retries the original exception is raised as-is so the caller's error funnel (e.g.
-    main.report_error) converts it into a reportable error. Works with both sync and async.
+    definitive client errors and raise immediately without retrying, as does any exception
+    carrying ``retryable = False`` (a deterministic failure such as a truncated completion).
+    After max_retries failed retries the original exception is raised as-is so the caller's
+    error funnel (e.g. main.report_error) converts it into a reportable error. Works with both
+    sync and async.
     """
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
@@ -61,6 +68,9 @@ def retry_fibonacci(max_retries: int = 10, base_delay: float = 1.0):
                 except Exception as e:
                     if _is_client_error(e):
                         # 4xx is a definitive client error (bad request, not found); retrying won't help.
+                        raise
+                    if _is_permanent(e):
+                        logger.error(f"{func.__name__} failed permanently: {e!r}")
                         raise
                     if attempt == max_retries:
                         logger.error(f"{func.__name__} failed after {max_retries + 1} attempts: {e!r}")
@@ -78,6 +88,9 @@ def retry_fibonacci(max_retries: int = 10, base_delay: float = 1.0):
                 except Exception as e:
                     if _is_client_error(e):
                         # 4xx is a definitive client error (bad request, not found); retrying won't help.
+                        raise
+                    if _is_permanent(e):
+                        logger.error(f"{func.__name__} failed permanently: {e!r}")
                         raise
                     if attempt == max_retries:
                         logger.error(f"{func.__name__} failed after {max_retries + 1} attempts: {e!r}")

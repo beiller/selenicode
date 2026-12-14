@@ -10,13 +10,20 @@ from core.retry import HttpError, retry_fibonacci
 
 logger = logging.getLogger()
 
-MIN_PRESERVE_RECENT_TOKENS = 2_000
-MAX_PRESERVE_RECENT_TOKENS = 8_000
 TOOL_OUTPUT_MAX_CHARS = 2_000
 SUMMARY_MAX_TOKENS = 16_384
+# Suggested summary length: head tokens / ratio, clamped, so a 150k head gets a real checkpoint instead of 2k bullets.
+SUMMARY_TARGET_RATIO = 20
+SUMMARY_MIN_TOKENS = 2_000
+SUMMARY_MAX_BUDGET = 12_000
 PRUNE_PROTECT_RATIO = 0.25
 PRUNE_MINIMUM_RATIO = 0.10
+# Prune thresholds are shares of the window, which never fire on a 512k context; cap them in absolute tokens.
+PRUNE_PROTECT_MAX = 32_000
+PRUNE_MINIMUM_TOKENS = 4_000
 PRUNED_TOOL_NOTE = "[Old tool result content cleared]"
+# Send the whole conversation (head + kept tail) to the summarizer while the clipped input fits this share of the window.
+SUMMARIZE_ALL_RATIO = 0.8
 # Fixed per-image estimate for token accounting (vision tokens scale with resolution, not file size).
 IMAGE_TOKEN_ESTIMATE = 2_048
 
@@ -116,8 +123,14 @@ def context_token_count(messages: list[Message]) -> int:
 
 
 def preserve_recent_budget(context_size: int) -> int:
-    budget = min(MAX_PRESERVE_RECENT_TOKENS, max(MIN_PRESERVE_RECENT_TOKENS, int(context_size * 0.25)))
-    return min(budget, compaction_target(context_size))
+    """How much recent conversation stays verbatim beside the summary (opencode's `keep`)."""
+    keep = max(int(config.COMPACTION_KEEP_TOKENS), int(context_size * _pct("COMPACTION_KEEP_PCT") / 100))
+    return min(keep, int(config.COMPACTION_KEEP_MAX), compaction_target(context_size))
+
+
+def summary_token_budget(head_tokens: int) -> int:
+    """Tokens of summary asked for, scaled to what was summarized so long sessions get a real checkpoint."""
+    return max(SUMMARY_MIN_TOKENS, min(SUMMARY_MAX_BUDGET, head_tokens // SUMMARY_TARGET_RATIO))
 
 
 def _tail_turns() -> int:
@@ -135,47 +148,62 @@ def turns(messages: list[Message]) -> list[list[int]]:
     return result
 
 
-def _split_turn(messages: list[Message], start: int, end: int, budget: int) -> int | None:
-    for i in range(start + 1, end):
-        if messages[i].get("role") == "tool":
-            continue
-        if context_token_count(messages[i:end]) <= budget:
-            return i
-    return None
+def _snap_start_back(messages: list[Message], start: int) -> int:
+    """Move a keep boundary back until every kept tool result has its assistant tool_calls in the tail."""
+    owners: dict[str, int] = {}
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                if tc.get("id"):
+                    owners[tc["id"]] = i
+    while start > 0:
+        earlier = [
+            owners[m["tool_call_id"]]
+            for m in messages[start:]
+            if m.get("role") == "tool" and owners.get(m.get("tool_call_id", ""), start) < start
+        ]
+        if not earlier:
+            return start
+        start = min(earlier)
+    return 0
 
 
 def select(messages: list[Message], context_size: int) -> tuple[list[Message], list[Message]]:
-    """Split history into (head, tail): the newest turns that fit the preserve budget are kept verbatim."""
+    """Split history into (head, tail): the newest messages that fit the keep budget stay verbatim.
+
+    The walk is per message, not per user turn: one agentic turn routinely spans 100k tokens of tool
+    traffic, and splitting on turns then kept only the last user message and summarized the rest away.
+    """
     limit = _tail_turns()
     if limit <= 0:
         return messages, []
-    all_turns = turns(messages)
-    if not all_turns:
-        return messages, []
     budget = preserve_recent_budget(context_size)
-    recent = all_turns[-limit:]
+    all_turns = turns(messages)
+    floor = all_turns[-limit][0] if len(all_turns) > limit else 0
     total = 0
-    keep_start: int | None = None
-    for i in range(len(recent) - 1, -1, -1):
-        t_start, t_end = recent[i]
-        size = context_token_count(messages[t_start:t_end])
-        if total + size <= budget:
-            total += size
-            keep_start = t_start
-            continue
-        split = _split_turn(messages, t_start, t_end, budget - total)
-        if split is not None:
-            keep_start = split
-        break
-    if keep_start is None or keep_start == 0:
+    keep_start = len(messages)
+    for i in range(len(messages) - 1, floor - 1, -1):
+        size = context_token_count([messages[i]])
+        if total + size > budget:
+            break
+        total += size
+        keep_start = i
+    if keep_start == len(messages):
         return messages, []
-    return messages[:keep_start], messages[keep_start:]
+    snapped = _snap_start_back(messages, keep_start)
+    if snapped == 0 and keep_start > 0:
+        return messages, []
+    return messages[:snapped], messages[snapped:]
 
 
 def prune(messages: list[Message], context_size: int) -> None:
-    """Erase old tool outputs to free space; the two newest user turns are protected."""
-    protect = int(context_size * PRUNE_PROTECT_RATIO)
-    minimum = int(context_size * PRUNE_MINIMUM_RATIO)
+    """Erase old tool outputs to free space; the two newest user turns are protected.
+
+    Thresholds are shares of the window capped in absolute tokens, otherwise a 512k context needs
+    128k of tool output before anything is pruned and the step never runs.
+    """
+    protect = min(int(context_size * PRUNE_PROTECT_RATIO), PRUNE_PROTECT_MAX)
+    minimum = min(int(context_size * PRUNE_MINIMUM_RATIO), PRUNE_MINIMUM_TOKENS)
     total = 0
     freed = 0
     to_prune: list[Message] = []
@@ -207,9 +235,12 @@ def prune(messages: list[Message], context_size: int) -> None:
 
 
 def _truncate_tool_output(text: str) -> str:
+    """Clip a tool output to head + tail: errors and result summaries sit at the end."""
     if len(text) <= TOOL_OUTPUT_MAX_CHARS:
         return text
-    return f"{text[:TOOL_OUTPUT_MAX_CHARS]}\n[Tool output truncated for compaction: omitted {len(text) - TOOL_OUTPUT_MAX_CHARS} chars]"
+    half = TOOL_OUTPUT_MAX_CHARS // 2
+    omitted = len(text) - TOOL_OUTPUT_MAX_CHARS
+    return f"{text[:half]}\n[Tool output truncated for compaction: omitted {omitted} chars]\n{text[-half:]}"
 
 
 def _content_to_text(content) -> str:
@@ -242,7 +273,7 @@ def to_summary_input(m: Message) -> dict:
     return out
 
 
-def build_prompt(previous_summary: str | None) -> str:
+def build_prompt(previous_summary: str | None, budget_tokens: int | None = None) -> str:
     anchor = (
         "\n".join(
             [
@@ -256,15 +287,29 @@ def build_prompt(previous_summary: str | None) -> str:
         if previous_summary
         else "Create a new anchored summary from the conversation history above."
     )
-    return "\n\n".join([anchor, SUMMARY_TEMPLATE])
+    parts = [anchor, SUMMARY_TEMPLATE]
+    if budget_tokens:
+        parts.append(
+            f"Length budget: aim for roughly {budget_tokens} tokens in total. That is enough to fill every section; "
+            "spend it on work state, decisions, open questions and file paths, and leave out anything the next agent "
+            "can re-read from the repository."
+        )
+    return "\n\n".join(parts)
+
+
+class SummaryTruncated(RuntimeError):
+    """The completion hit the output token limit; re-sending the same request truncates the same way."""
+
+    retryable = False
 
 
 @retry_fibonacci()
 async def summarize_messages(base_url: str, model: str, system_prompt: str, messages: list[dict]) -> str:
     """Send head history plus template prompt to the model (one HTTP request, retried on failure).
 
-    Raises on non-200 responses and empty completions; after retries are exhausted the original
-    exception propagates so the caller's error funnel can report it."""
+    Raises on non-200 responses, empty completions, and completions cut off by the output limit;
+    after retries are exhausted the original exception propagates so the caller's error funnel can
+    report it."""
     body: dict = {
         "model": model,
         "messages": [{"role": "system", "content": system_prompt}, *messages],
@@ -275,6 +320,7 @@ async def summarize_messages(base_url: str, model: str, system_prompt: str, mess
     if config.REASONING_EFFORT:
         body["reasoning_effort"] = config.REASONING_EFFORT
     parts: list[str] = []
+    finish: str | None = None
     async with aiohttp.ClientSession() as session:
         async with session.post(
             f"{base_url}/v1/chat/completions",
@@ -298,9 +344,13 @@ async def summarize_messages(base_url: str, model: str, system_prompt: str, mess
                     content = choices[0].get("delta", {}).get("content")
                     if content:
                         parts.append(content)
+                    if choices[0].get("finish_reason"):
+                        finish = choices[0]["finish_reason"]
     summary = "".join(parts).strip()
     if not summary:
         raise RuntimeError("empty completion (model may have exhausted max_tokens on reasoning)")
+    if finish == "length":
+        raise SummaryTruncated(f"summary hit the {SUMMARY_MAX_TOKENS}-token output limit; it would be truncated")
     return summary
 
 
@@ -314,14 +364,12 @@ def find_previous_summary(messages: list[Message]) -> tuple[str | None, int | No
 async def compact_messages(
     base_url: str, messages: list[Message], session_id: SessionID, context_size: int, model: str
 ) -> bool:
-    """Opencode-style compaction: prune old tool outputs, then replace the head with an anchored
-    structured summary (marker user message + assistant summary message) and keep the newest turns verbatim.
-    Returns True when a summary was applied, False when there was nothing to compact; raises when
-    summarization fails after retries."""
+    """Opencode-style compaction: replace the head with an anchored structured summary (marker user
+    message + assistant summary message), keep the newest messages verbatim, and clear stale tool
+    output. Returns True when a summary was applied, False when there was nothing to compact; raises
+    when summarization fails after retries."""
     if context_token_count(messages) <= compaction_target(context_size):
         return False
-
-    prune(messages, context_size)
 
     previous_summary, prev_idx = find_previous_summary(messages)
     history = messages[prev_idx + 1 :] if prev_idx is not None else messages
@@ -329,9 +377,18 @@ async def compact_messages(
     if not head:
         return False
 
+    # Built before pruning so the checkpoint sees real tool output, not "[Old tool result content cleared]".
     model_input = [to_summary_input(m) for m in head]
+    tail_input = [to_summary_input(m) for m in tail]
+    if context_token_count(model_input + tail_input) <= int(context_size * SUMMARIZE_ALL_RATIO):
+        # opencode summarizes the whole conversation, so the checkpoint also covers what is kept verbatim.
+        model_input += tail_input
+    else:
+        prune(model_input, context_size)  # too big to send whole: clear oldest tool outputs in the copy
+    prompt = build_prompt(previous_summary, summary_token_budget(context_token_count(head)))
+    prune(messages, context_size)  # free stale tool output in the live history (kept tail, failed compaction)
     summary = await summarize_messages(
-        base_url, model, SUMMARY_SYSTEM_PROMPT, model_input + [{"role": "user", "content": build_prompt(previous_summary)}]
+        base_url, model, SUMMARY_SYSTEM_PROMPT, model_input + [{"role": "user", "content": prompt}]
     )
 
     new_messages: list[Message] = [

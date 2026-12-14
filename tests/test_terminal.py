@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import clients.terminal as t2
-from core.bus import CompactionDone, Error, History, Logo, ServerStatus, Token, TurnDone, UsageReport
+from core.bus import CompactionDone, ContextEstimate, Error, History, Logo, ServerStatus, Token, TurnDone, UsageReport
 
 
 def fill(state: t2.UIState, n: int) -> None:
@@ -258,6 +258,14 @@ class TestApplyEvent(unittest.TestCase):
         # next turn's TurnDone clears it
         t2.apply_event(state, TurnDone("m2"))
         self.assertEqual(state.status, "ready")
+
+    def test_context_estimate_seeds_the_token_meter_on_restart(self):
+        state = t2.UIState(context_size=100)
+        self.assertEqual(state.tokens, 0)
+        t2.apply_event(state, ContextEstimate("", 42))
+        self.assertEqual(state.tokens, 42)
+        line = t2.render_frame(state, height=5, width=80)[-2][0][0]
+        self.assertIn("42/100", line)
 
     def test_status_bar_token_percentage(self):
         state = t2.UIState(context_size=1600)

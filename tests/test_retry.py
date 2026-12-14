@@ -46,6 +46,36 @@ class TestRetryFibonacci(unittest.TestCase):
             asyncio.run(always_fail())
         self.assertIs(ctx.exception, original)
 
+    def test_non_retryable_marker_raises_immediately(self):
+        calls = {"n": 0}
+
+        class Permanent(RuntimeError):
+            retryable = False
+
+        @retry_fibonacci(max_retries=3, base_delay=0.01)
+        async def truncated():
+            calls["n"] += 1
+            raise Permanent("cut off")
+
+        with self.assertRaises(Permanent):
+            asyncio.run(truncated())
+        self.assertEqual(calls["n"], 1)
+
+    def test_non_retryable_marker_raises_immediately_when_sync(self):
+        calls = {"n": 0}
+
+        class Permanent(RuntimeError):
+            retryable = False
+
+        @retry_fibonacci(max_retries=3, base_delay=0.01)
+        def truncated():
+            calls["n"] += 1
+            raise Permanent("cut off")
+
+        with self.assertRaises(Permanent):
+            truncated()
+        self.assertEqual(calls["n"], 1)
+
     def test_args_and_kwargs_pass_through(self):
         @retry_fibonacci(max_retries=1, base_delay=0.01)
         async def add(a, b, c=0):

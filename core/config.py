@@ -56,6 +56,11 @@ REASONING_EFFORT = _data["server"].get("reasoning_effort", "") or ""
 COMPACTION_TAIL_TURNS = _data["compaction"]["tail_turns"]
 COMPACTION_TRIGGER_PCT = _data["compaction"]["trigger_pct"]
 COMPACTION_TARGET_PCT = _data["compaction"]["target_pct"]
+# Tokens of recent conversation kept verbatim beside a summary: keep_tokens as a floor, scaled up by
+# keep_pct of the context window, never above keep_max (opencode keeps 15k; big windows want more).
+COMPACTION_KEEP_TOKENS = _data["compaction"].get("keep_tokens", 15_000)
+COMPACTION_KEEP_PCT = _data["compaction"].get("keep_pct", 10.0)
+COMPACTION_KEEP_MAX = _data["compaction"].get("keep_max", 64_000)
 MAX_IMAGE_BYTES = _data["vision"]["max_image_bytes"]
 # Runtime state: whether the loaded model exposes the multimodal capability (set by main at startup).
 VISION_SUPPORTED = False

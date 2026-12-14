@@ -145,12 +145,132 @@ class TestPrune(CompactionBase):
 
 
 class TestBudget(CompactionBase):
-    def test_preserve_recent_budget_clamps(self):
-        with mock.patch.object(config, "COMPACTION_TARGET_PCT", 50.0):
-            self.assertEqual(compaction.preserve_recent_budget(16384), 4096)
-        with mock.patch.object(config, "COMPACTION_TARGET_PCT", 20.0):
-            self.assertEqual(compaction.preserve_recent_budget(16384), 3276)
-        self.assertEqual(compaction.preserve_recent_budget(1_000_000), 8000)
+    def _keep(self, ctx, target_pct=50.0, floor=15_000, pct=10.0, cap=64_000):
+        with mock.patch.multiple(
+            config,
+            COMPACTION_TARGET_PCT=target_pct,
+            COMPACTION_KEEP_TOKENS=floor,
+            COMPACTION_KEEP_PCT=pct,
+            COMPACTION_KEEP_MAX=cap,
+        ):
+            return compaction.preserve_recent_budget(ctx)
+
+    def test_keep_floor_scales_with_window(self):
+        self.assertEqual(self._keep(16_384), 8_192)  # target caps the 15k floor on a small window
+        self.assertEqual(self._keep(512_000), 51_200)  # 10% of the window beats the 15k floor
+        self.assertEqual(self._keep(2_000_000), 64_000)  # keep_max caps the share
+
+    def test_keep_capped_by_target(self):
+        self.assertEqual(self._keep(16_384, target_pct=20.0), 3_276)
+
+    def test_summary_token_budget_scales_with_head_size(self):
+        self.assertEqual(compaction.summary_token_budget(1_000), compaction.SUMMARY_MIN_TOKENS)
+        self.assertEqual(compaction.summary_token_budget(40_000), 2_000)
+        self.assertEqual(compaction.summary_token_budget(300_000), compaction.SUMMARY_MAX_BUDGET)
+
+    def test_truncate_tool_output_keeps_head_and_tail(self):
+        text = "H" * 5_000 + "TAIL_MARKER"
+        out = compaction._truncate_tool_output(text)
+        self.assertTrue(out.startswith("H" * 100))
+        self.assertTrue(out.endswith("TAIL_MARKER"))
+        self.assertIn("omitted", out)
+
+
+class TestTailSelection(CompactionBase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.multiple(
+            config, COMPACTION_KEEP_TOKENS=15_000, COMPACTION_KEEP_PCT=10.0, COMPACTION_KEEP_MAX=64_000
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_huge_single_turn_still_keeps_recent_messages(self):
+        # One user turn spanning a giant tool output: the walk is per message, so recent replies survive.
+        messages = [
+            {"role": "user", "content": "do the thing"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "T" * 400_000},
+            {"role": "assistant", "content": "after the big output"},
+            {"role": "user", "content": "and now?"},
+        ]
+        head, tail = compaction.select(messages, context_size=163_840)
+        self.assertGreaterEqual(len(tail), 2)
+        self.assertEqual(tail[-1]["content"], "and now?")
+        self.assertIn("after the big output", [m.get("content") for m in tail])
+
+    def test_tail_snaps_back_to_the_owning_tool_call(self):
+        messages = [
+            {"role": "user", "content": "u0"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "x" * 60_000},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": "y" * 60_000},
+            {"role": "assistant", "content": "done"},
+        ]
+        head, tail = compaction.select(messages, context_size=163_840)
+        self.assertTrue(tail, "expected a verbatim tail")
+        self.assertNotEqual(tail[0]["role"], "tool")
+        kept_ids = {tc["id"] for m in tail if m.get("tool_calls") for tc in m["tool_calls"]}
+        orphaned = [m["tool_call_id"] for m in tail if m["role"] == "tool" and m["tool_call_id"] not in kept_ids]
+        self.assertEqual(orphaned, [])
+
+    def test_summarizer_input_includes_the_kept_tail(self):
+        messages = [
+            {"role": "user", "content": "U" * 160_000},
+            {"role": "assistant", "content": "A" * 160_000},
+            {"role": "user", "content": "recent question"},
+            {"role": "assistant", "content": "recent answer"},
+        ]
+        self.run_compact(messages, context_size=163_840)
+        sent = self.summarize_calls[0]
+        contents = [str(m.get("content")) for m in sent]
+        self.assertTrue(any("recent question" in c for c in contents))
+        self.assertTrue(any("Length budget" in c for c in contents))
+
+    def test_nothing_to_compact_when_history_fits_the_keep_budget(self):
+        messages = [{"role": "user", "content": "short"}, {"role": "assistant", "content": "ok"}]
+        head, tail = compaction.select(messages, context_size=163_840)
+        self.assertEqual(head, [])
+        self.assertEqual(len(tail), 2)
+
+    def test_summarizer_sees_unpruned_tool_output(self):
+        # prune() clears stale tool output, but the checkpoint must be written from the real content.
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "tool", "tool_call_id": "c1", "content": "OLD_OUTPUT_MARKER " + "T" * 600_000},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+        ]
+        self.run_compact(messages, context_size=512_000)
+        self.assertTrue(any("OLD_OUTPUT_MARKER" in str(m.get("content")) for m in self.summarize_calls[0]))
+
+    def test_prune_fires_on_a_large_window(self):
+        # Shares of a 512k window used to demand 128k before pruning anything; the caps make it work.
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "tool", "tool_call_id": "c1", "content": "T" * 200_000},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+        ]
+        compaction.prune(messages, context_size=512_000)
+        self.assertEqual(messages[1]["content"], compaction.PRUNED_TOOL_NOTE)
 
 
 class TestMultimodalAccounting(unittest.TestCase):

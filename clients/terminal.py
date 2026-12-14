@@ -42,6 +42,7 @@ from typing import Callable
 from core.bus import (
     Bus,
     CompactionDone,
+    ContextEstimate,
     Error,
     History,
     Interrupt,
@@ -1169,6 +1170,9 @@ def apply_event(state: UIState, event) -> None:
             state.status_style = STY_STATUS
         case UsageReport(_, data):
             state.tokens = int(data.get("prompt_tokens", 0)) + int(data.get("completion_tokens", 0))
+        case ContextEstimate(_, tokens):
+            # Restored history has no provider usage yet: seed the meter with a local estimate.
+            state.tokens = tokens
         case History(messages):
             for block in blocks_from_history(messages):
                 state.blocks.append(block)

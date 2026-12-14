@@ -226,9 +226,10 @@ async def wait_for_context_size(user_id: UserID = "") -> None:
             continue
         trigger = compaction_trigger(CONTEXT_SIZE)
         target = compaction_target(CONTEXT_SIZE)
-        logger.info(f"Context size: {CONTEXT_SIZE}; auto-trigger at {trigger} tokens, shrink-to target {target} tokens")
+        keep = preserve_recent_budget(CONTEXT_SIZE)
+        logger.info(f"Context size: {CONTEXT_SIZE}; auto-compact above {trigger} tokens, keeping ~{keep} verbatim")
         if target >= trigger:
-            logger.warning("Shrink-to target is not below the auto-trigger; auto-compaction will be a no-op")
+            logger.warning("Compaction target is not below the auto-trigger; auto-compaction will be a no-op")
         if user_id:
             emit(user_id, "info", f"Context size for {CURRENT_MODEL}: {CONTEXT_SIZE} tokens (auto-compact above {trigger})")
         bus.outbound.put_nowait(ServerStatus(True))
@@ -421,6 +422,7 @@ async def handle_think_command(user_id: UserID, msg_id: str, text: str) -> None:
 from core.bus import (
     Bus,
     CompactionDone,
+    ContextEstimate,
     Error,
     History,
     Interrupt,
@@ -432,7 +434,13 @@ from core.bus import (
     UsageReport,
     UserMessage,
 )
-from core.compaction import compact_messages, compaction_target, compaction_trigger, context_token_count
+from core.compaction import (
+    compact_messages,
+    compaction_target,
+    compaction_trigger,
+    context_token_count,
+    preserve_recent_budget,
+)
 from core.conversation import (
     approximate_token_count,
     archive_conversation,
@@ -1013,7 +1021,7 @@ async def handle_message(user_input: str, base_url: str, user_id: UserID, sessio
         if effective_context_size(user_id, messages) > compaction_trigger(CONTEXT_SIZE):
             logger.info("Compacting conversation")
             compacted = await compact_messages(base_url, messages, session_id, CONTEXT_SIZE, CURRENT_MODEL)
-            size = approximate_token_count(json.dumps(messages))
+            size = context_token_count(messages)
             if not compacted and size > compaction_trigger(CONTEXT_SIZE):
                 report_error(user_id, f"Compaction failed; context still {size} tokens")
             else:
@@ -1106,7 +1114,7 @@ async def compact_session(user_id: UserID = "", session_id: SessionID = ""):
     logger.info(f"Compacting session {session_id} on request")
     compacted = await compact_messages(base_url, messages, session_id, CONTEXT_SIZE, CURRENT_MODEL)
     write_conversation(session_id, messages)
-    size = approximate_token_count(json.dumps(messages))
+    size = context_token_count(messages)
     if not compacted and size > compaction_trigger(CONTEXT_SIZE):
         return json.dumps({"error": f"compaction failed; context still {size} tokens"})
     return json.dumps({"status": f"Compaction complete. Context size is {size} of {CONTEXT_SIZE}"})
@@ -1298,15 +1306,20 @@ async def async_main(client_type: str, session_id: str | None = None) -> None:
 
     bus.bind()
 
+    restored: list[dict] = []
+    if resume:
+        try:
+            restored = read_conversation(session_id)
+        except (OSError, ValueError) as e:
+            logger.warning(f"Could not load history for session {session_id}: {e}")
+
+    if restored:
+        # The token meter would otherwise read 0 until the first response lands; seed it with a local estimate.
+        bus.outbound.put_nowait(ContextEstimate("", context_token_count(restored)))
+
     if client_type == "terminal":
-        messages = []
-        if resume:
-            try:
-                messages = read_conversation(session_id)
-            except (OSError, ValueError) as e:
-                logger.warning(f"Could not load history for session {session_id}: {e}")
-        if messages:
-            bus.outbound.put_nowait(History(messages))
+        if restored:
+            bus.outbound.put_nowait(History(restored))
         else:
             logo = _load_logo()
             if logo:
