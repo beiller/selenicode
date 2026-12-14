@@ -45,7 +45,7 @@ def fts_query(term: str) -> str:
     return " ".join(f'"{w}"' for w in words)
 
 
-def search(term: str) -> str:
+def search(term: str, limit: int = 10) -> str:
     if not fts_query(term):
         return json.dumps({"query": term, "count": 0, "matches": []}, indent=2)
     conn = sqlite3.connect(DB)
@@ -76,8 +76,8 @@ def search(term: str) -> str:
         highlight(d.content, ?) as highlighted,
         snippet(d.content, ?) as snippets_text
         FROM fts_docs JOIN docs d ON d.id = fts_docs.rowid
-        WHERE fts_docs MATCH ? ORDER BY rank""",
-        (term, term, fts_query(term)),
+        WHERE fts_docs MATCH ? ORDER BY rank LIMIT ?""",
+        (term, term, fts_query(term), limit),
     )
 
     matches = []

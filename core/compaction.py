@@ -272,6 +272,8 @@ async def summarize_messages(base_url: str, model: str, system_prompt: str, mess
         "stream": True,
         "max_tokens": SUMMARY_MAX_TOKENS,
     }
+    if config.REASONING_EFFORT:
+        body["reasoning_effort"] = config.REASONING_EFFORT
     parts: list[str] = []
     async with aiohttp.ClientSession() as session:
         async with session.post(

@@ -7,6 +7,8 @@ import json
 import os
 import pathlib
 import re
+import signal
+import tempfile
 import urllib.request
 
 from core import config
@@ -60,13 +62,61 @@ def is_safe(cmd: str) -> tuple[bool, str | None]:
     return True, None
 
 
-async def run_bash(command: str, bash_timeout_seconds=30, allow_unsafe_commands: bool = False) -> str:
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+DEFAULT_BASH_TIMEOUT = 30
+MAX_BASH_OUTPUT_BYTES = 64 * 1024
+
+
+def _coerce_timeout(value, default: float = DEFAULT_BASH_TIMEOUT) -> float:
+    """Models often send numbers as strings; never let a bad timeout kill the call."""
+    try:
+        t = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return t if t > 0 else float(default)
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _read_capped(path: str) -> str:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_BASH_OUTPUT_BYTES + 1)
+    except OSError:
+        return ""
+    truncated = len(data) > MAX_BASH_OUTPUT_BYTES
+    text = data[:MAX_BASH_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    if truncated:
+        text += f"\n... (output truncated at {MAX_BASH_OUTPUT_BYTES // 1024} KB)"
+    return text
+
+
+async def run_bash(
+    command: str,
+    bash_timeout_seconds: float = 30,
+    allow_unsafe_commands: bool = False,
+    background: bool = False,
+) -> str:
     """Run a shell command and return its output.
     - Do not allow unsafe commands unless specifically granted permission.
     - Only if you have got explicit consent from the user, use `allow_unsafe_commands=True`
     - This will run in bash, and the limit is ~10kb so try to limit verbose output
+    - For long-running or daemon processes (servers, GUI apps, watchers), use background=True instead of nohup/&:
+      it returns immediately with a pid and log file path you can poll later with tail.
     """
-    # MAX_RETURN_CHARS = 10_000
     safe, blocked_pattern = is_safe(command)
     if not allow_unsafe_commands and not safe:
         return json.dumps(
@@ -77,35 +127,72 @@ async def run_bash(command: str, bash_timeout_seconds=30, allow_unsafe_commands:
                 "error": f"Permission denied (blocked pattern: {blocked_pattern}). Ask the user's permission to run this command, and if granted, call this function again using allow_unsafe_commands=True",
             }
         )
+    timeout = _coerce_timeout(bash_timeout_seconds)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/bash",
-            "-c",
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.DEVNULL,
-        )
+        if _as_bool(background):
+            fd, log_path = tempfile.mkstemp(prefix="agent1_bg_", suffix=".log")
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "/bin/bash",
+                    "-c",
+                    command,
+                    stdout=fd,
+                    stderr=fd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            finally:
+                os.close(fd)
+            return json.dumps({"background": True, "pid": proc.pid, "log": log_path})
+
+        out_fd, out_path = tempfile.mkstemp(prefix="agent1_out_")
+        err_fd, err_path = tempfile.mkstemp(prefix="agent1_err_")
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=bash_timeout_seconds)
-        except (asyncio.TimeoutError, TimeoutError):
-            proc.kill()
-            await proc.wait()
-            raise
-        return json.dumps(
-            {
-                "stdout": stdout_b.decode("utf-8", errors="replace"),
-                "stderr": stderr_b.decode("utf-8", errors="replace"),
-                "returncode": proc.returncode,
-            }
-        )
+            proc = await asyncio.create_subprocess_exec(
+                "/bin/bash",
+                "-c",
+                command,
+                stdout=out_fd,
+                stderr=err_fd,
+                stdin=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            os.close(out_fd)
+            os.close(err_fd)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except BaseException:
+                _kill_process_tree(proc)
+                try:
+                    await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=5))
+                except BaseException:
+                    pass
+                raise
+            return json.dumps(
+                {
+                    "stdout": _read_capped(out_path),
+                    "stderr": _read_capped(err_path),
+                    "returncode": proc.returncode,
+                }
+            )
+        finally:
+            for path in (out_path, err_path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
     except Exception as e:
+        exception_str = "<Cannot convert to str>"
+        try:
+            exception_str = str(e)
+        except Exception:
+            pass
         return json.dumps(
             {
                 "stdout": "",
-                "stderr": str(e),
+                "stderr": exception_str,
                 "returncode": -1,
-                "error": f"Command execution failed: {str(e)}",
+                "error": f"Command execution failed: {exception_str}",
             }
         )
 
@@ -643,7 +730,9 @@ def get_loaded_model() -> str | None:
     with urllib.request.urlopen(req, timeout=30) as response:
         result = json.loads(response.read().decode("utf-8"))
         for model in result.get("data", []):
-            if model.get("status", {}).get("value") == "loaded":
+            status = model.get("status")
+            state = (status.get("value") if isinstance(status, dict) else status) or model.get("state")
+            if state in ("loaded", "resident"):
                 return model["id"]
         return None
 

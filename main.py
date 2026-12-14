@@ -13,6 +13,7 @@ import string
 import sys
 import threading
 import types
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -60,7 +61,11 @@ shutdown = asyncio.Event()
 
 SLASH_COMMANDS = [
     ("/compact", "summarize older conversation to free context space"),
+    ("/model [name]", "list models from the server (* = active), or switch to <name>"),
+    ("/think [effort]", "show/set reasoning effort (eg low, high; 'off' clears it)"),
     ("/server <url> [key]", "switch to a different model server (eg http(s)://localhost:8080, optional API key)"),
+    ("/save_config", "write the current in-memory config to config.json"),
+    ("/show_config", "print the current in-memory config"),
     ("/help", "show this list"),
 ]
 
@@ -98,6 +103,7 @@ def load_model_and_set(model_name: str):
         unload_model(loaded_model)
     load_model(model_name)
     CURRENT_MODEL = model_name
+    config.CURRENT_MODEL = model_name
 
 
 def _fetch_models_once(base_url: str) -> list[dict]:
@@ -107,38 +113,98 @@ def _fetch_models_once(base_url: str) -> list[dict]:
         return json.loads(response.read().decode("utf-8")).get("data", [])
 
 
+def _fetch_props_once(base_url: str, model: str) -> dict:
+    """Single-attempt fetch of /props for one model.
+
+    Park/restore servers advertise a model's context window in /v1/models only while
+    it is resident; /props?model=<name> answers for parked ones too, and may take as
+    long as a model load because the server restores the model to answer."""
+    qs = urllib.parse.urlencode({"model": model})
+    req = urllib.request.Request(f"{base_url}/props?{qs}", method="GET", headers=config.auth_headers())
+    with urllib.request.urlopen(req, timeout=90) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _reported_context_size(model: dict) -> int | None:
+    """The context size a /v1/models entry advertises (llama.cpp meta.n_ctx or vLLM max_model_len)."""
+    n_ctx = (model.get("meta") or {}).get("n_ctx", 0) or model.get("max_model_len", 0)
+    return int(n_ctx) if n_ctx > 0 else None
+
+
 def _parse_context_size(models: list[dict]) -> int | None:
-    """Extract the context size from a /v1/models response (llama.cpp meta.n_ctx or vLLM max_model_len)."""
-    for preferred in (True, False):
-        for model in models:
-            if preferred and model.get("id") != CURRENT_MODEL:
-                continue
-            n_ctx = (model.get("meta") or {}).get("n_ctx", 0) or model.get("max_model_len", 0)
-            if n_ctx > 0:
-                return int(n_ctx)
+    """Extract the context size of CURRENT_MODEL from a /v1/models response.
+
+    Only an entry for the model actually in use may set the size: a parked model
+    reports nothing, and falling back to another (still resident) model's window would
+    silently keep the previous model's number after a switch. Any-model fallback is
+    kept for servers that advertise no id matching CURRENT_MODEL."""
+    named = [m for m in models if m.get("id") == CURRENT_MODEL]
+    for model in named or models:
+        size = _reported_context_size(model)
+        if size is not None:
+            return size
+    return None
+
+
+def _parse_props_context_size(props: dict) -> int | None:
+    """The context window from a /props response (default_generation_settings.n_ctx)."""
+    settings = props.get("default_generation_settings")
+    settings = settings if isinstance(settings, dict) else {}
+    params = settings.get("params")
+    params = params if isinstance(params, dict) else {}
+    for value in (settings.get("n_ctx"), params.get("n_ctx"), props.get("n_ctx")):
+        if isinstance(value, int) and value > 0:
+            return value
     return None
 
 
 def _parse_vision_supported(models: list[dict]) -> bool:
     """True when the model serves vision (llama-server /v1/models).
 
-    Prefers an exact id match for CURRENT_MODEL, falls back to any loaded model
-    (the server may report a different id than the configured name). Handles both
-    capability shapes seen in the wild: a list containing "multimodal" and a dict
-    with an "image" flag."""
+    Decided by CURRENT_MODEL's own entry when it advertises capabilities, so switching
+    away from a multimodal model does not keep its capability. Entries that say nothing
+    (parked models advertise none) are skipped, and servers with no id matching
+    CURRENT_MODEL fall back to any model that does report them. Handles both capability
+    shapes seen in the wild: a list containing "multimodal" and a dict with an
+    "image" flag."""
     for preferred in (True, False):
         for model in models:
             if preferred and model.get("id") != CURRENT_MODEL:
                 continue
             caps = model.get("capabilities") or []
+            if not caps:
+                continue  # this entry says nothing either way
             if isinstance(caps, dict):
                 return bool(caps.get("image"))
-            if "multimodal" in caps:
-                return True
+            return "multimodal" in caps
     return False
 
 
-async def wait_for_context_size() -> None:
+async def _resolve_context_size() -> int:
+    """One attempt at the context window of CURRENT_MODEL (raises until it is known).
+
+    /v1/models is authoritative for a resident model. A parked model (park/restore
+    servers) lists no window there, so /props?model=<name> is asked next - it answers
+    for parked models too, and nothing else's number is ever substituted. Vision support
+    is refreshed from the same model list."""
+    if not config.BASE_URL:
+        raise RuntimeError("no server URL configured (set 'server.url' in config.json)")
+    models = await _run_daemon(_fetch_models_once, config.BASE_URL)
+    n_ctx = _parse_context_size(models)
+    if n_ctx is None and CURRENT_MODEL:
+        try:
+            props = await _run_daemon(_fetch_props_once, config.BASE_URL, CURRENT_MODEL)
+        except Exception as e:
+            logger.info(f"/props lookup for {CURRENT_MODEL} failed: {e!r}")
+        else:
+            n_ctx = _parse_props_context_size(props)
+    if n_ctx is None:
+        raise RuntimeError(f"server reports no context size for model {CURRENT_MODEL or '?'}")
+    config.VISION_SUPPORTED = _parse_vision_supported(models)
+    return n_ctx
+
+
+async def wait_for_context_size(user_id: UserID = "") -> None:
     """Keep trying to get the context size from the server until it succeeds; never gives up.
 
     Every failed attempt surfaces an error to the user with the next retry delay (capped Fibonacci)."""
@@ -151,17 +217,10 @@ async def wait_for_context_size() -> None:
             return
         attempt += 1
         try:
-            if not config.BASE_URL:
-                raise RuntimeError("no server URL configured (set 'server.url' in config.json)")
-            models = await _run_daemon(_fetch_models_once, config.BASE_URL)
-            n_ctx = _parse_context_size(models)
-            if n_ctx is None:
-                raise RuntimeError(f"No context size in model list for {CURRENT_MODEL}")
-            CONTEXT_SIZE = n_ctx
-            config.VISION_SUPPORTED = _parse_vision_supported(models)
+            CONTEXT_SIZE = await _resolve_context_size()
         except Exception as e:
             logger.warning(f"Context size check failed (attempt {attempt}): {e!r}; retrying in {delay_a:.0f}s")
-            report_error("", f"Model server connection failed (attempt {attempt}): {e} - retrying in {delay_a:.0f}s")
+            report_error("", f"Model server check failed (attempt {attempt}): {e} - retrying in {delay_a:.0f}s")
             await asyncio.sleep(delay_a)
             delay_a, delay_b = min(delay_b, 60.0), min(delay_a + delay_b, 60.0)
             continue
@@ -170,6 +229,8 @@ async def wait_for_context_size() -> None:
         logger.info(f"Context size: {CONTEXT_SIZE}; auto-trigger at {trigger} tokens, shrink-to target {target} tokens")
         if target >= trigger:
             logger.warning("Shrink-to target is not below the auto-trigger; auto-compaction will be a no-op")
+        if user_id:
+            emit(user_id, "info", f"Context size for {CURRENT_MODEL}: {CONTEXT_SIZE} tokens (auto-compact above {trigger})")
         bus.outbound.put_nowait(ServerStatus(True))
         ctx_ready.set()
 
@@ -233,8 +294,123 @@ async def handle_server_command(user_id: UserID, msg_id: str, text: str) -> None
         ctx_task.cancel()
     CONTEXT_SIZE = None
     ctx_ready.clear()
-    ctx_task = asyncio.create_task(wait_for_context_size())
+    ctx_task = asyncio.create_task(wait_for_context_size(user_id))
     logger.info(f"/server: switched to {url} (from {user_id})")
+    bus.outbound.put_nowait(TurnDone(msg_id))
+
+
+def _model_capabilities(model: dict) -> dict:
+    """The capabilities entry of a /v1/models record, tolerating both dict and list shapes."""
+    caps = model.get("capabilities") or {}
+    return caps if isinstance(caps, dict) else {}
+
+
+async def handle_model_command(user_id: UserID, msg_id: str, text: str) -> None:
+    """`/model`: list models from the server; `/model <name>`: switch to another model.
+
+    Switching uses the router-mode load/unload endpoints when the server has them;
+    otherwise (e.g. radiance, which parks/restores on demand) it verifies the model
+    exists and switches in memory only. Either way the context-size gate is re-armed,
+    since a different model may serve a different context window."""
+    global CONTEXT_SIZE, ctx_task, CURRENT_MODEL
+    parts = text.split()
+    if len(parts) == 1:
+        try:
+            models = await _run_daemon(_fetch_models_once, config.BASE_URL)
+        except Exception as e:
+            report_error(user_id, "Could not fetch model list", e)
+            bus.outbound.put_nowait(TurnDone(msg_id))
+            return
+        if not models:
+            emit(user_id, "info", "Server reported no models")
+        else:
+            lines = []
+            for m in models:
+                marker = "*" if m.get("id") == CURRENT_MODEL else " "
+                state = m.get("state") or (m.get("status") or {}).get("value", "?")
+                n_ctx = m.get("max_model_len") or (m.get("meta") or {}).get("n_ctx") or "?"
+                lines.append(f"{marker} {m.get('id', '?'):<30} [{state}]  ctx={n_ctx}")
+            emit(user_id, "info", "Models (* = active):\n" + "\n".join(lines))
+        bus.outbound.put_nowait(TurnDone(msg_id))
+        return
+    name = parts[1]
+    if name == CURRENT_MODEL:
+        emit(user_id, "info", f"Model already active: {name}")
+        bus.outbound.put_nowait(TurnDone(msg_id))
+        return
+    try:
+        await _run_daemon(load_model_and_set, name)
+    except Exception as e:
+        if not _is_unsupported_endpoint(e):
+            report_error(user_id, f"Failed to switch to model {name!r}", e)
+            bus.outbound.put_nowait(TurnDone(msg_id))
+            return
+        # The server has no load/unload endpoints; it may still route by model name.
+        try:
+            models = await _run_daemon(_fetch_models_once, config.BASE_URL)
+        except Exception as e2:
+            report_error(user_id, f"Failed to switch to model {name!r}", e2)
+            bus.outbound.put_nowait(TurnDone(msg_id))
+            return
+        ids = [str(m.get("id")) for m in models]
+        if name not in ids:
+            report_error(user_id, f"Model {name!r} not found on server; available: {', '.join(ids)}")
+            bus.outbound.put_nowait(TurnDone(msg_id))
+            return
+        CURRENT_MODEL = name
+        config.CURRENT_MODEL = name
+    logger.info(f"/model: switched to {name} (from {user_id})")
+    emit(user_id, "info", f"Model switched to {name}; re-checking context size...")
+    if ctx_task is not None and not ctx_task.done():
+        ctx_task.cancel()
+    CONTEXT_SIZE = None
+    ctx_ready.clear()
+    ctx_task = asyncio.create_task(wait_for_context_size(user_id))
+    bus.outbound.put_nowait(TurnDone(msg_id))
+
+
+async def _fetch_reasoning_efforts() -> list[str]:
+    """Reasoning efforts advertised by the server for the active model (empty if unknown)."""
+    try:
+        models = await _run_daemon(_fetch_models_once, config.BASE_URL)
+    except Exception:
+        return []
+    for preferred in (True, False):
+        for m in models:
+            if preferred and m.get("id") != CURRENT_MODEL:
+                continue
+            efforts = _model_capabilities(m).get("reasoning_efforts")
+            if isinstance(efforts, list) and efforts:
+                return [str(e) for e in efforts]
+    return []
+
+
+async def handle_think_command(user_id: UserID, msg_id: str, text: str) -> None:
+    """`/think`: show the current reasoning effort and what the server supports.
+
+    `/think <effort>`: set it (validated against the server's list when advertised);
+    `/think off` clears it so the server default applies."""
+    parts = text.split()
+    efforts = await _fetch_reasoning_efforts()
+    if len(parts) == 1:
+        current = config.REASONING_EFFORT or "(server default)"
+        supported = ", ".join(efforts) if efforts else "unknown (server does not advertise them)"
+        emit(user_id, "info", f"Reasoning effort: {current}\nSupported: {supported}")
+        bus.outbound.put_nowait(TurnDone(msg_id))
+        return
+    effort = parts[1].lower()
+    if effort in ("off", "default"):
+        config.REASONING_EFFORT = ""
+        emit(user_id, "info", "Reasoning effort cleared (server default)")
+        bus.outbound.put_nowait(TurnDone(msg_id))
+        return
+    if efforts and effort not in efforts:
+        report_error(user_id, f"Unsupported reasoning effort {effort!r}; available: {', '.join(efforts)}")
+        bus.outbound.put_nowait(TurnDone(msg_id))
+        return
+    config.REASONING_EFFORT = effort
+    logger.info(f"/think: reasoning effort set to {effort} (from {user_id})")
+    emit(user_id, "info", f"Reasoning effort set to {effort}")
     bus.outbound.put_nowait(TurnDone(msg_id))
 
 
@@ -447,6 +623,8 @@ async def stream_chat_completion(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if config.REASONING_EFFORT:
+        body["reasoning_effort"] = config.REASONING_EFFORT
     # Only the request open is retried; a mid-stream failure propagates (partial output already emitted).
     session, resp = await _open_chat_stream(base_url, body)
     try:
@@ -583,38 +761,88 @@ def report_error(user_id: UserID, message: str, exc: BaseException | None = None
         bus.outbound.put_nowait(Error(user_id, message))
 
 
+# Tools whose effect depends on (or mutates) ordering relative to other calls in the
+# same batch; a batch containing one of these runs sequentially.
+ORDER_SENSITIVE_TOOLS = {"change_working_directory"}
+
+
+async def _execute_one_tool_call(tc: ToolCallRef, registry: dict[str, ToolHandler], user_id: UserID) -> str:
+    name = tc["function"]["name"]
+    args: dict[str, str] = json.loads(tc["function"]["arguments"])
+    handler = registry.get(name)
+    if handler is None:
+        report_error(user_id, f"Unknown tool: {name}")
+        return json.dumps({"error": f"unknown tool: {name}"})
+    args_short = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    if len(args_short) > 200:
+        args_short = args_short[0:200] + "..."
+    emit(user_id, "tool", f"{name}({args_short})", extra={"name": name, "args": args})
+    try:
+        if inspect.iscoroutinefunction(handler):
+            return await handler(**args)
+        # Offload blocking tools to a worker thread so the event loop
+        # (UI rendering, interrupt polling, other clients) keeps running. An interrupt
+        # stops waiting on it but cannot stop the thread, so only async tools (run_bash)
+        # actually tear down their work.
+        return await asyncio.to_thread(handler, **args)
+    except Exception as e:
+        report_error(user_id, f"Tool {name} failed", e)
+        return json.dumps({"error": f"Tool {name} raised an exception: {e}"})
+
+
+INTERRUPTED_TOOL_OUTPUT = json.dumps({"error": "interrupted by the user before this call finished"})
+
+
+async def _record_tool_output(
+    tc: ToolCallRef, registry: dict[str, ToolHandler], user_id: UserID, outputs: list[str | None], index: int
+) -> None:
+    """Keep whatever finished: an interrupt leaves the other slots empty for the stub."""
+    outputs[index] = await _execute_one_tool_call(tc, registry, user_id)
+
+
+async def _run_tool_batch(
+    tool_calls: list[ToolCallRef], registry: dict[str, ToolHandler], user_id: UserID, outputs: list[str | None]
+) -> None:
+    if len(tool_calls) > 1 and not any(tc["function"]["name"] in ORDER_SENSITIVE_TOOLS for tc in tool_calls):
+        await asyncio.gather(
+            *(_record_tool_output(tc, registry, user_id, outputs, i) for i, tc in enumerate(tool_calls)),
+            return_exceptions=True,  # a sibling must not be orphaned by one call failing
+        )
+    else:
+        for i, tc in enumerate(tool_calls):
+            await _record_tool_output(tc, registry, user_id, outputs, i)
+
+
 async def execute_tool_calls(
     assistant_msg: Message, registry: dict[str, ToolHandler], user_id: UserID
 ) -> list[Message]:
-    """Return the assistant message + one tool-result message per call."""
+    """Return the assistant message + one tool-result message per call.
+
+    Multiple calls in one turn run concurrently (results stay in call order), unless the
+    batch contains an order-sensitive tool, which forces sequential execution.
+
+    The batch is raced against the user's interrupt: cancelling unwinds async tools (a
+    running run_bash kills its process group) and every call without a result gets an
+    explicit interrupted stub, so the assistant message never carries dangling tool_calls.
+    The flag stays set for run_tool_loop to end the turn."""
     tool_calls: list[ToolCallRef] = assistant_msg.get("tool_calls", [])
     if not tool_calls:
         return []
 
+    outputs: list[str | None] = [None] * len(tool_calls)
+    batch_task = asyncio.create_task(_run_tool_batch(tool_calls, registry, user_id, outputs))
+    interrupt_waiter = asyncio.create_task(_wait_interrupt(user_id))
+    done, pending = await asyncio.wait({batch_task, interrupt_waiter}, return_when=asyncio.FIRST_COMPLETED)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    if batch_task in done and not batch_task.cancelled() and (exc := batch_task.exception()) is not None:
+        logger.error(f"Tool batch failed: {exc!r}")  # reported per call too; the stub keeps history valid
+
     results: list[Message] = [assistant_msg]
-    for tc in tool_calls:
-        name = tc["function"]["name"]
-        args: dict[str, str] = json.loads(tc["function"]["arguments"])
-        handler = registry.get(name)
-        if handler is None:
-            output = json.dumps({"error": f"unknown tool: {name}"})
-            report_error(user_id, f"Unknown tool: {name}")
-        else:
-            args_short = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            if len(args_short) > 200:
-                args_short = args_short[0:200] + "..."
-            emit(user_id, "tool", f"{name}({args_short})", extra={"name": name, "args": args})
-            try:
-                if inspect.iscoroutinefunction(handler):
-                    output = await handler(**args)
-                else:
-                    # Offload blocking tools to a worker thread so the event loop
-                    # (UI rendering, interrupt polling, other clients) keeps running.
-                    output = await asyncio.to_thread(handler, **args)
-            except Exception as e:
-                report_error(user_id, f"Tool {name} failed", e)
-                output = json.dumps({"error": f"Tool {name} raised an exception: {e}"})
-        results.append(make_tool_result_message(tc["id"], _tool_output_to_content(output)))
+    for tc, output in zip(tool_calls, outputs):
+        content = output if output is not None else INTERRUPTED_TOOL_OUTPUT
+        results.append(make_tool_result_message(tc["id"], _tool_output_to_content(content)))
     return results
 
 
@@ -757,6 +985,12 @@ async def run_tool_loop(base_url: str, user_id: UserID, messages: list[Message],
             stamped["timestamp"] = datetime.now().isoformat()
             messages.append(stamped)
 
+        if user_id in bus.interrupted:
+            # Interrupted mid-tool: the results above keep the history valid (one per call).
+            bus.interrupted.discard(user_id)
+            emit(user_id, "info", "Interrupted. What can I help you with?")
+            return ""
+
         tool_counter += 1
         if tool_counter > max_calls:
             report_error(user_id, f"Too many tool calls ({max_calls}), giving up on this turn")
@@ -881,7 +1115,8 @@ async def compact_session(user_id: UserID = "", session_id: SessionID = ""):
 def _is_gate_command(event) -> bool:
     """Commands that must work while the context-size gate is closed."""
     return isinstance(event, UserMessage) and (
-        event.text.lower().startswith("/server") or event.text.lower() == "/help"
+        event.text.lower().startswith(("/server", "/model", "/think", "/save_config", "/show_config"))
+        or event.text.lower() == "/help"
     )
 
 
@@ -908,6 +1143,40 @@ async def main(resume: bool = False, session_id: str | None = None) -> None:
                     return True
                 if text.lower() == "/help":
                     emit(user_id, "info", "Available commands:\n" + "\n".join(f"{name:<15} {desc}" for name, desc in SLASH_COMMANDS))
+                    bus.outbound.put_nowait(TurnDone(msg_id))
+                    return True
+                if text.lower().startswith("/model"):
+                    await handle_model_command(user_id, msg_id, text)
+                    return True
+                if text.lower().startswith("/think"):
+                    await handle_think_command(user_id, msg_id, text)
+                    return True
+                if text.lower().startswith("/show_config"):
+                    shown = {
+                        "client": config.CLIENT,
+                        "server": {
+                            "url": config.BASE_URL,
+                            "api_key": "(set)" if config.API_KEY else "",
+                            "model": CURRENT_MODEL,
+                            "reasoning_effort": config.REASONING_EFFORT or "(server default)",
+                        },
+                        "context_size": CONTEXT_SIZE,
+                        "compaction": {
+                            "tail_turns": config.COMPACTION_TAIL_TURNS,
+                            "trigger_pct": config.COMPACTION_TRIGGER_PCT,
+                            "target_pct": config.COMPACTION_TARGET_PCT,
+                        },
+                        "vision": {"max_image_bytes": config.MAX_IMAGE_BYTES},
+                    }
+                    emit(user_id, "info", "Current config:\n" + json.dumps(shown, indent=2))
+                    bus.outbound.put_nowait(TurnDone(msg_id))
+                    return True
+                if text.lower().startswith("/save_config"):
+                    try:
+                        path = config.save()
+                        emit(user_id, "info", f"Config saved to {path}")
+                    except Exception as e:
+                        report_error(user_id, "Failed to save config", e)
                     bus.outbound.put_nowait(TurnDone(msg_id))
                     return True
                 if CONTEXT_SIZE is None:  # defensive; main() gates prompts before dispatch

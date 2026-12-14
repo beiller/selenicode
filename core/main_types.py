@@ -54,6 +54,7 @@ class ChatCompletionRequest(TypedDict, total=False):
     tools: list[Tool]
     tool_choice: str
     stream: bool
+    reasoning_effort: str
 
 
 # ---------------------------------------------------------------------------

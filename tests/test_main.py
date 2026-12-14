@@ -179,6 +179,144 @@ class TestInterrupt(unittest.TestCase):
         self.assertEqual(done[0].tokens_after, 800)
 
 
+class TestInterruptDuringToolCall(unittest.TestCase):
+    """ctrl+c must tear down a running tool, not merely be noticed after it finishes."""
+
+    def _assistant_with_calls(self, *names) -> dict:
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+                for i, name in enumerate(names)
+            ],
+        }
+
+    def test_interrupt_cancels_a_running_async_tool(self):
+        import time
+
+        b = bus_mod.Bus()
+        state = {"cancelled": False}
+
+        async def slow() -> str:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+            return "never"
+
+        async def scenario():
+            b.bind()
+            with mock.patch.object(main, "bus", b):
+                task = asyncio.create_task(main.execute_tool_calls(self._assistant_with_calls("slow"), {"slow": slow}, "u1"))
+                await asyncio.sleep(0.2)
+                b.post(bus_mod.Interrupt("u1"))
+                t0 = time.monotonic()
+                msgs = await task
+                return msgs, time.monotonic() - t0
+
+        msgs, elapsed = asyncio.run(scenario())
+        self.assertTrue(state["cancelled"])
+        self.assertLess(elapsed, 2)
+        self.assertEqual([m["role"] for m in msgs], ["assistant", "tool"])  # no dangling tool_call
+        self.assertIn("interrupted", msgs[1]["content"])
+
+    def test_interrupt_kills_a_running_shell_command(self):
+        import subprocess
+        import time
+
+        b = bus_mod.Bus()
+        marker = "ctrlc_probe_marker"
+
+        async def scenario():
+            b.bind()
+            with mock.patch.object(main, "bus", b):
+                msg = self._assistant_with_calls("run_bash")
+                msg["tool_calls"][0]["function"]["arguments"] = json.dumps(
+                    {"command": f"sleep 30 # {marker}", "bash_timeout_seconds": 60}
+                )
+                task = asyncio.create_task(main.execute_tool_calls(msg, {"run_bash": main.run_bash}, "u1"))
+                await asyncio.sleep(0.5)
+                b.post(bus_mod.Interrupt("u1"))
+                t0 = time.monotonic()
+                msgs = await task
+                elapsed = time.monotonic() - t0
+                await asyncio.sleep(0.5)  # give the killed process group time to disappear
+            return elapsed, msgs, subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.strip()
+
+        elapsed, msgs, leftover = asyncio.run(scenario())
+        self.assertLess(elapsed, 5)
+        self.assertEqual(leftover, "", f"command still running after interrupt: {leftover}")
+        self.assertIn("interrupted", msgs[1]["content"])
+
+    def test_finished_tools_keep_their_results_and_pairing_stays_one_to_one(self):
+        b = bus_mod.Bus()
+
+        async def quick() -> str:
+            return json.dumps({"ok": True})
+
+        async def slow() -> str:
+            await asyncio.sleep(30)
+            return "never"
+
+        async def scenario():
+            b.bind()
+            with mock.patch.object(main, "bus", b):
+                task = asyncio.create_task(
+                    main.execute_tool_calls(self._assistant_with_calls("quick", "slow"), {"quick": quick, "slow": slow}, "u1")
+                )
+                await asyncio.sleep(0.3)
+                b.post(bus_mod.Interrupt("u1"))
+                return await task
+
+        msgs = asyncio.run(scenario())
+        self.assertEqual([m["role"] for m in msgs], ["assistant", "tool", "tool"])
+        self.assertIn('"ok": true', msgs[1]["content"])
+        self.assertIn("interrupted", msgs[2]["content"])
+
+    def test_turn_ends_after_interrupted_tools(self):
+        b = bus_mod.Bus()
+        messages = [{"role": "user", "content": "hi"}]
+
+        async def fake_stream(base_url, msgs, tools, session_id, user_id):
+            yield {
+                "choices": [
+                    {"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "slow", "arguments": "{}"}}]}}
+                ]
+            }
+
+        async def slow() -> str:
+            await asyncio.sleep(30)
+            return "never"
+
+        async def set_flag(b):
+            await asyncio.sleep(0.2)
+            b.interrupted.add("u1")
+
+        async def scenario():
+            b.bind()
+            with mock.patch.object(main, "bus", b), \
+                 mock.patch.object(main, "stream_chat_completion", fake_stream), \
+                 mock.patch.object(main, "get_tools", lambda: ([], {"slow": slow})), \
+                 mock.patch.object(main, "compaction_trigger", lambda s: 10**9), \
+                 mock.patch.object(main, "context_token_count", lambda m: 1):
+                flag = asyncio.create_task(set_flag(b))
+                result = await main.run_tool_loop("http://x", "u1", messages, "sess")
+                flag.cancel()
+            return result
+
+        self.assertEqual(asyncio.run(scenario()), "")
+        self.assertFalse(b.interrupted)  # consumed, so the next turn is not cancelled by mistake
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool"])
+        infos = []
+        while not b.outbound.empty():
+            e = b.outbound.get_nowait()
+            if isinstance(e, bus_mod.Token) and e.role == "info":
+                infos.append(e.text)
+        self.assertTrue(any("Interrupted." in t for t in infos), infos)
+
+
 class TestAsyncMainHistory(unittest.TestCase):
     def _run_async_main(self, client_type, session_id):
         async def fake_run(bus, context_size=0):
@@ -636,7 +774,7 @@ class TestServerCommand(unittest.TestCase):
     def test_server_switches_url_and_resets_gate(self):
         spawned = {"n": 0}
 
-        async def fake_wait():
+        async def fake_wait(user_id=""):
             spawned["n"] += 1
             await asyncio.sleep(30)
 
@@ -697,7 +835,7 @@ class TestServerCommand(unittest.TestCase):
             with mock.patch.object(main, "bus", b), mock.patch.object(
                 main, "handle_message", ok_handle
             ), mock.patch.object(
-                main, "wait_for_context_size", lambda: asyncio.sleep(30)
+                main, "wait_for_context_size", lambda uid="": asyncio.sleep(30)
             ):
                 b.bind()
                 b.post(bus_mod.UserMessage("u1", "/server http://new.example:9000", "m1"))  # bare URL clears the key
@@ -725,7 +863,7 @@ class TestServerCommand(unittest.TestCase):
             b = bus_mod.Bus()
             with mock.patch.object(main, "bus", b), mock.patch.object(
                 main, "handle_message", ok_handle
-            ), mock.patch.object(main, "wait_for_context_size", lambda: asyncio.sleep(30)):
+            ), mock.patch.object(main, "wait_for_context_size", lambda uid="": asyncio.sleep(30)):
                 b.bind()
                 main.CONTEXT_SIZE = None
                 main.ctx_ready = asyncio.Event()  # fresh event: binds to the first loop that uses it
@@ -946,6 +1084,119 @@ class TestStartupLoadModel(unittest.TestCase):
     def test_success_no_lookup(self):
         calls = self._run_startup(None, None)
         self.assertEqual(calls, ["load_model_and_set"])
+
+
+RADIANCE_MODELS = [
+    {"id": "qwen4", "owned_by": "radiance", "state": "cold"},
+    {
+        "id": "flashnext",
+        "owned_by": "radiance",
+        "max_model_len": 262144,
+        "capabilities": {"chat": True, "image": True},
+        "state": "resident",
+    },
+]
+
+
+class TestContextSizeFollowsModelSwitch(unittest.TestCase):
+    """A parked model must not inherit another (still resident) model's context window."""
+
+    def setUp(self):
+        self._model = main.CURRENT_MODEL
+        main.CONTEXT_SIZE = None
+        main.ctx_ready.clear()
+        main.shutdown.clear()
+        main.ctx_task = None
+
+    def tearDown(self):
+        main.CURRENT_MODEL = self._model
+        config.CURRENT_MODEL = self._model
+        main.CONTEXT_SIZE = None
+        main.ctx_ready.clear()
+        main.shutdown.clear()
+        main.ctx_task = None
+
+    def test_parked_model_reports_no_size_of_its_own(self):
+        with mock.patch.object(main, "CURRENT_MODEL", "qwen4"):
+            self.assertIsNone(main._parse_context_size(RADIANCE_MODELS))
+
+    def test_resident_model_size_is_used(self):
+        with mock.patch.object(main, "CURRENT_MODEL", "flashnext"):
+            self.assertEqual(main._parse_context_size(RADIANCE_MODELS), 262144)
+
+    def test_unlisted_configured_name_may_use_any_reported_size(self):
+        with mock.patch.object(main, "CURRENT_MODEL", "model"):
+            self.assertEqual(main._parse_context_size(RADIANCE_MODELS), 262144)
+
+    def test_props_supplies_the_parked_models_size(self):
+        async def scenario():
+            with mock.patch.object(main, "CURRENT_MODEL", "qwen4"), \
+                 mock.patch.object(main, "_fetch_models_once", lambda url: RADIANCE_MODELS), \
+                 mock.patch.object(
+                     main, "_fetch_props_once", lambda url, model: {"default_generation_settings": {"n_ctx": 512000}}
+                 ):
+                return await main._resolve_context_size()
+
+        self.assertEqual(asyncio.run(scenario()), 512000)
+
+    def test_props_failure_is_not_silently_answered_by_another_model(self):
+        async def scenario():
+            with mock.patch.object(main, "CURRENT_MODEL", "qwen4"), \
+                 mock.patch.object(main, "_fetch_models_once", lambda url: RADIANCE_MODELS), \
+                 mock.patch.object(main, "_fetch_props_once", mock.Mock(side_effect=RuntimeError("no /props"))):
+                with self.assertRaises(RuntimeError):
+                    await main._resolve_context_size()
+
+        asyncio.run(scenario())
+
+    def test_vision_capability_of_another_model_does_not_leak(self):
+        models = [
+            {"id": "qwen4", "capabilities": {"chat": True, "image": False}},
+            {"id": "flashnext", "capabilities": {"chat": True, "image": True}},
+        ]
+        with mock.patch.object(main, "CURRENT_MODEL", "qwen4"):
+            self.assertFalse(main._parse_vision_supported(models))
+
+    def test_model_switch_updates_context_size_to_the_new_model(self):
+        import urllib.error
+
+        async def scenario():
+            b = bus_mod.Bus()
+            b.bind()
+            with mock.patch.object(main, "bus", b), \
+                 mock.patch.object(main, "CURRENT_MODEL", "flashnext"), \
+                 mock.patch.object(main, "_fetch_models_once", lambda url: [dict(m) for m in RADIANCE_MODELS]), \
+                 mock.patch.object(
+                     main, "_fetch_props_once", lambda url, model: {"default_generation_settings": {"n_ctx": 512000}}
+                 ), \
+                 mock.patch.object(main, "get_loaded_model", lambda: "flashnext"), \
+                 mock.patch.object(
+                     main,
+                     "load_model",
+                     mock.Mock(side_effect=urllib.error.HTTPError("http://x/models/load", 404, "no route", {}, None)),
+                 ):
+                main.CONTEXT_SIZE = 262144  # the resident model's window, resolved at startup
+                main.ctx_ready.set()
+                await main.handle_model_command("u1", "m1", "/model qwen4")
+                self.assertIsNone(main.CONTEXT_SIZE)  # gate closed until the new size is known
+                for _ in range(300):
+                    if main.ctx_ready.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                events = []
+                try:
+                    while True:
+                        events.append(b.outbound.get_nowait())
+                except Exception:
+                    pass
+                return {"model": main.CURRENT_MODEL, "size": main.CONTEXT_SIZE, "events": events}
+
+        out = asyncio.run(scenario())
+        self.assertEqual(out["model"], "qwen4")
+        self.assertEqual(out["size"], 512000)
+        infos = [e.text for e in out["events"] if isinstance(e, bus_mod.Token) and e.role == "info"]
+        self.assertTrue(any("re-checking context size" in t for t in infos))
+        self.assertTrue(any("512000" in t for t in infos), infos)
 
 
 if __name__ == "__main__":
