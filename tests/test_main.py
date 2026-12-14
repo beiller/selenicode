@@ -317,6 +317,34 @@ class TestInterruptDuringToolCall(unittest.TestCase):
         self.assertTrue(any("Interrupted." in t for t in infos), infos)
 
 
+class TestCli(unittest.TestCase):
+    def _run_cli(self, argv):
+        seen = []
+
+        async def fake_async_main(client, session_id=None):
+            seen.append((client, session_id))
+
+        with mock.patch.object(main, "async_main", fake_async_main), mock.patch.object(sys, "argv", argv):
+            main.cli()
+        return seen
+
+    def test_positional_client_and_session(self):
+        self.assertEqual(self._run_cli(["selenicode", "terminal", "abc123"]), [("terminal", "abc123")])
+
+    def test_no_args_uses_configured_client(self):
+        self.assertEqual(self._run_cli(["selenicode"]), [(config.CLIENT, None)])
+
+    def test_help_exits_without_running(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_cli(["selenicode", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_unknown_flag_is_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_cli(["selenicode", "--nope"])
+        self.assertNotEqual(ctx.exception.code, 0)
+
+
 class TestAsyncMainHistory(unittest.TestCase):
     def _run_async_main(self, client_type, session_id):
         async def fake_run(bus, context_size=0):

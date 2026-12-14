@@ -32,10 +32,7 @@ pip install .
 # Point at an OpenAI-compatible LLM server (e.g. llama-server):
 # edit config.json -> server.url, server.api_key, server.model
 
-# Start the terminal coding agent in a safe container (no files, you will need to git clone)
-./selenicode
-
-# Alternatively, to run very unsafe (will have full permissions of your current user)
+# Run the terminal coding agent (it runs with your user's permissions)
 selenicode terminal
 ```
 
@@ -46,20 +43,8 @@ selenicode terminal
 - Python 3.10+ installed
 - Git installed
 - An OpenAI-compatible LLM server (e.g. llama-server) reachable from this machine
-- (Optional) podman for the container option
 
-### Option 1: Podman Container
-
-This is a quick terminal way to run:
-
-```bash
-# WARNING: Uses host network (insecure but more secure than filesystem access)
-./selenicode [session_id]
-```
-
-The container starts a fresh conversation; pass a session id to resume one (see Sessions below). This has no files so you want to pull in a project using git perhaps first. The conversation history / session is stored locally in ./conversations
-
-### Option 2: Local Install (Dangerous)
+### Run
 
 ```bash
 # Run the terminal UI (alternatively use discord_client or irc_client)
@@ -68,21 +53,21 @@ selenicode [terminal|discord_client|irc_client] [session_id]
 
 ### Sessions
 
-Conversations are stored in `./conversations` and can be resumed by session id:
+Conversations are stored in `~/.selenicode/conversations` and can be resumed by session id:
 
 ```bash
-selenicode terminal <session_id>   # local
-./selenicode <session_id>         # container
+selenicode terminal <session_id>
 ```
 
 Pass `true` to resume the most recent conversation. The session id is printed on exit.
 
 ## Configuration
 
-`config.json` (local, gitignored) is layered over `config.defaults.json`:
+Settings are layered, later wins: built-ins -> `core/config.defaults.json` (packaged) -> `~/.selenicode/config.json` -> `config.json` in the directory you run from (gitignored).
 
 - `server.url` / `server.api_key` / `server.model` - OpenAI-compatible LLM server (e.g. llama-server); empty by default, set before first run
 - `compaction.tail_turns` / `trigger_pct` / `target_pct` - conversation compaction behaviour
+- `compaction.keep_tokens` / `keep_pct` / `keep_max` - how much recent conversation a compaction keeps verbatim beside the summary (floor, share of the context window, ceiling)
 - `client` - default client when none is given on the command line
 
 The client is selected as the first CLI argument:
@@ -172,28 +157,28 @@ Skills are located in the `skills/` directory as `.md` files. Each file defines 
 │   ├── bus.py           # Typed event bus
 │   ├── compaction.py    # Conversation compaction
 │   ├── config.py        # Configuration loading
+│   ├── config.defaults.json # Default configuration (packaged)
 │   ├── conversation.py  # Conversation management
 │   ├── main_types.py    # Type definitions
 │   ├── retry.py         # HTTP retry logic
 │   ├── search.py        # Conversation search
 │   └── tools.py         # Tool definitions and skill loading
-├── config.defaults.json # Default configuration (committed)
 ├── config.json          # Local configuration (gitignored)
 ├── pyproject.toml       # Packaging (pip install . → `selenicode` executable)
 ├── requirements.txt     # Python dependencies
-├── selenicode           # Container runner script
+├── assets/              # Shipped data: logo.txt, SYSTEM.md (system prompt)
 ├── .env                # Environment variables (custom)
-├── Dockerfile          # Container build config
 ├── clients/            # Client implementations
 │   ├── __init__.py
 │   ├── terminal.py     # Terminal client
 │   ├── discord_client.py # Discord integration
 │   └── irc_client.py   # IRC integration
-├── skills/             # Skill definitions (.md files)
+├── skills/             # Bundled skills (.md files, shipped in the wheel)
 │   ├── curl.md         # URL fetching skill
 │   └── mux.md          # Background task skill
+├── local_skills/       # Your own skills (gitignored; ~/.selenicode/local_skills when installed)
 ├── tests/              # Test suite (pytest)
-└── conversations/      # Stored conversation history (.txt and .json files)
+└── ~/.selenicode/      # Runtime data: conversations/, agent1.log, fallback config.json
 ```
 
 ## Extending

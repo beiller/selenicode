@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import importlib
@@ -10,12 +11,13 @@ import json
 import logging
 import random
 import string
-import sys
 import threading
 import types
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from logging.handlers import RotatingFileHandler
 from typing import AsyncIterator, Callable, Union, get_type_hints
 
@@ -588,11 +590,11 @@ def _prepare_message(m: Message) -> Message:
 # Paths
 # ---------------------------------------------------------------------------
 
-ROOT_DIR = config.ROOT_DIR
-SYSTEM_MD = ROOT_DIR / "SYSTEM.md"
-SKILLS_DIR = ROOT_DIR / "skills"
-LOCAL_SKILLS_DIR = ROOT_DIR / "local_skills"
-LOGO_FILE = ROOT_DIR / "assets" / "logo.txt"
+# Shipped with the package, not the working directory: a pip install has these in site-packages.
+SYSTEM_MD = config.PACKAGE_ROOT / "assets" / "SYSTEM.md"
+SKILLS_DIR = config.PACKAGE_ROOT / "skills"
+LOCAL_SKILLS_DIR = config.local_dir("local_skills")
+LOGO_FILE = config.PACKAGE_ROOT / "assets" / "logo.txt"
 
 
 def _load_logo() -> str | None:
@@ -607,11 +609,25 @@ def _load_logo() -> str | None:
 # ---------------------------------------------------------------------------
 
 
+_SYSTEM_MD_WARNED = False
+
+
+def _system_content() -> str:
+    """Contents of the packaged system prompt, warning once if this install is missing it."""
+    global _SYSTEM_MD_WARNED
+    if SYSTEM_MD.exists():
+        return SYSTEM_MD.read_text()
+    if not _SYSTEM_MD_WARNED:
+        _SYSTEM_MD_WARNED = True
+        logger.warning(f"System prompt not found at {SYSTEM_MD}; running without one")
+    return ""
+
+
 async def stream_chat_completion(
     base_url: str, messages: list[Message], tools: list[Tool], session_id: SessionID, user_id: UserID
 ) -> AsyncIterator[ChatCompletionChunk]:
     """Send a streaming chat completion request, yielding SSE chunks asynchronously."""
-    system_content = SYSTEM_MD.read_text() if SYSTEM_MD.exists() else ""
+    system_content = _system_content()
 
     # Add dynamic context to system prompt (keep stable across calls so the server's prompt cache can be reused)
     session_context = f"\n\nActive session: {session_id}"
@@ -1351,15 +1367,26 @@ async def async_main(client_type: str, session_id: str | None = None) -> None:
             print(f"Your session id: {session_id}")
 
 
+def _version() -> str:
+    try:
+        return _pkg_version("selenicode")
+    except PackageNotFoundError:
+        return "unknown (running from source)"
+
+
 def cli() -> None:
-    client = config.CLIENT
-    if len(sys.argv) > 1:
-        client = sys.argv[1]
-    session_id: str | None = None
-    if len(sys.argv) > 2:
-        session_id = sys.argv[2]
+    parser = argparse.ArgumentParser(prog="selenicode", description="Local-first coding assistant.")
+    parser.add_argument(
+        "client",
+        nargs="?",
+        default=config.CLIENT,
+        help="client to run: terminal (default), discord_client or irc_client",
+    )
+    parser.add_argument("session_id", nargs="?", help="session id to resume, or 'true' for the most recent")
+    parser.add_argument("--version", action="version", version=f"selenicode {_version()}")
+    args = parser.parse_args()
     # Run the async function with proper cancellation handling
-    asyncio.run(async_main(client, session_id))
+    asyncio.run(async_main(args.client, args.session_id))
 
 
 if __name__ == "__main__":

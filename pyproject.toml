@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selenicode"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first coding assistant with terminal, Discord and IRC clients"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,7 +19,11 @@ selenicode = "main:cli"
 
 [tool.setuptools]
 py-modules = ["main"]
-packages = ["core", "clients", "assets"]
+packages = ["core", "clients", "assets", "skills"]
 
+# Runtime data lives inside packages so a pip install gets it: system prompt + logo (assets),
+# default config (core), bundled skills (skills).
 [tool.setuptools.package-data]
-assets = ["*.txt"]
+assets = ["*.txt", "*.md"]
+core = ["config.defaults.json"]
+skills = ["*.md"]
