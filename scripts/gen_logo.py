@@ -1,143 +1,165 @@
+#!/usr/bin/env python3
+"""Generate assets/logo.txt: a truecolor half-block eclipse beside a block-font wordmark.
+
+    python scripts/gen_logo.py
+
+The last line of the artwork holds a `{meta}` placeholder that main.py replaces at startup with
+runtime info (model, context size), so keep it in the file.
+"""
+
+import math
+import re
 from pathlib import Path
 
-def lerp(a, b, t):
-    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "assets" / "logo.txt"
 
-def quant(c, steps):
-    out = []
-    for v in c:
-        i = min(steps - 1, int(v / 256 * steps))
-        lo, hi = (i * 256) // steps, ((i + 1) * 256) // steps
-        out.append(lo + (hi - lo) // 2)
-    return tuple(out)
+MOON_W, MOON_H = 24, 13  # cells: 1 col wide, 2 sub-pixel rows tall
+GAP = 3
+NAME = "SELENICODE"
 
-# ---------------- moon ----------------
-H, W = 14, 30            # rows, cols (px: x=col, y=row*2+half)
-cx, cy, r = 15, 14, 14   # main disc
-dx, r2 = 8, 15           # shadow disc (crescent on the left)
-
-BRIGHT_LO = (147, 197, 253)
-BRIGHT_HI = (240, 248, 255)
-SHADOW = (82, 96, 128)
+LIT_HI = (240, 248, 255)  # crescent, lit edge
+LIT_LO = (147, 197, 253)  # crescent, away from the light
+SHADOW_LIMB = (126, 142, 176)  # where the shadow meets the lit side
+SHADOW_DEEP = (56, 66, 94)  # far side of the shadow disc
+RIM = (191, 234, 234)  # thin bright limb
 STAR = (210, 225, 250)
+NAME_LO = (144, 208, 240)
+NAME_HI = (240, 240, 240)
+META = (150, 162, 186)
 
-def inside(x, y, cxx, cyy, rr):
-    return (x - cxx) ** 2 + (y - cyy) ** 2 <= rr * rr
-
-moon_rows = []
-for row in range(H):
-    cells = []  # (char, color) per column
-    for x in range(W):
-        tb = inside(x, 2*row, cx, cy, r) and not inside(x, 2*row, cx+dx, cy, r2)
-        bb = inside(x, 2*row+1, cx, cy, r) and not inside(x, 2*row+1, cx+dx, cy, r2)
-        ts = inside(x, 2*row, cx, cy, r) and inside(x, 2*row, cx+dx, cy, r2)
-        bs = inside(x, 2*row+1, cx, cy, r) and inside(x, 2*row+1, cx+dx, cy, r2)
-        if tb and bb:
-            t = x / (W - 1)
-            cells.append(('\u2588', quant(lerp(BRIGHT_HI, BRIGHT_LO, t), 6)))
-        elif tb and not bb:
-            cells.append(('\u2580', quant(lerp(BRIGHT_HI, BRIGHT_LO, x / (W - 1)), 6)))
-        elif bb and not tb:
-            cells.append(('\u2584', quant(lerp(BRIGHT_HI, BRIGHT_LO, x / (W - 1)), 6)))
-        elif ts or bs:
-            cells.append(('\u2588' if (ts and bs) else ('\u2580' if ts else '\u2584'), SHADOW))
-        else:
-            cells.append((' ', None))
-    moon_rows.append(cells)
-
-stars = {(W - 3, 2), (2, H - 3), (W - 7, H - 5)}
-for (sx, sy) in stars:
-    if moon_rows[sy][sx] == (' ', None):
-        moon_rows[sy][sx] = ('*', STAR)
-
-# ---------------- text ----------------
+# 5 rows; '#' is an inked cell. 4 cols wide (O is 5) so the wordmark stays narrow enough to sit
+# beside the moon inside an 80-column terminal, while C / O / D stay distinct.
 FONT = {
-'s': [" ####", "#    ", " ### ", "    #", "#### "],
-'e': [" ####", "#   #", "#### ", "#    ", " ####"],
-'l': ["#  ", "#  ", "#  ", "#  ", "## "],
-'n': [" ##  #", "##   #", "##  ##", "##  ##", "##  ##"],
-'i': [" # ", "   ", " # ", " # ", "###"],
-'c': [" ####", "#    ", "#    ", "#    ", " ####"],
-'o': [" ### ", "#   #", "#   #", "#   #", " ### "],
-'d': ["    #", " ####", "#  ##", "#   #", " ####"],
+    "S": ["####", "#   ", "### ", "   #", "####"],
+    "E": ["####", "#   ", "### ", "#   ", "####"],
+    "L": ["#   ", "#   ", "#   ", "#   ", "####"],
+    "N": ["#  #", "## #", "####", "# ##", "#  #"],
+    "I": ["####", " ## ", " ## ", " ## ", "####"],
+    "C": ["### ", "#   ", "#   ", "#   ", "### "],
+    "O": [" ###", "#  #", "#  #", "#  #", " ###"],
+    "D": ["### ", "#  #", "#  #", "#  #", "### "],
 }
-word = "selenicode"
-text_rows = []
-for r_ in range(5):
-    line = ""
-    for ch in word:
-        line += FONT[ch][r_] + " "
-    text_rows.append(line.rstrip())
-TW = max(len(l) for l in text_rows)
 
-# ---------------- emit with SGR runs ----------------
-def sgr(c):
-    return f"\x1b[38;2;{c[0]};{c[1]};{c[2]}m"
+# 4x4 ordered (Bayer) threshold matrix: dithers the gradients so they do not posterize.
+BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
+DITHER = 0.12
 
-def emit(cells_or_chars, color_at):
-    # cells: list of (char, color-or-None); merge consecutive same-color non-space runs
-    out = []
-    i = 0
-    n = len(cells_or_chars)
-    while i < n:
-        ch, col = cells_or_chars[i]
-        if ch == ' ' or col is None:
-            j = i
-            while j < n and (cells_or_chars[j][0] == ' ' or cells_or_chars[j][1] is None):
-                j += 1
-            out.append(''.join(c for c, _ in cells_or_chars[i:j]))
-            i = j
-        else:
-            j = i + 1
-            while j < n and cells_or_chars[j][0] != ' ' and cells_or_chars[j][1] == col:
-                j += 1
-            out.append(sgr(col) + ''.join(c for c, _ in cells_or_chars[i:j]) + "\x1b[39m")
-            i = j
-    return ''.join(out)
 
-lines = []
-for cells in moon_rows:
-    lines.append(emit(cells, None))
-lines.append("")
-for r_ in range(5):
-    line = text_rows[r_]
-    cells = []
-    for x, ch in enumerate(line.ljust(TW)):
-        if ch == ' ':
-            cells.append((' ', None))
-        else:
-            t = x / (TW - 1)
-            cells.append((ch, quant(lerp(BRIGHT_LO, BRIGHT_HI, t), 8)))
-    lines.append(emit(cells, None))
+def lerp(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))  # type: ignore[return-value]
 
-data = "\n".join(lines) + "\n"
-out_path = Path(__file__).resolve().parent.parent / "assets" / "logo.txt"
-out_path.write_text(data, encoding="utf-8")
 
-# preview (stripped)
-import re
-def preview(cells_list):
-    out = []
-    for cells in cells_list:
-        row = []
-        for ch, col in cells:
-            if ch == ' ':
-                row.append(' ')
-            elif col is None or col == SHADOW:
-                row.append('.')
+def fg(rgb: tuple[int, int, int], text: str) -> str:
+    return f"\x1b[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}\x1b[39m"
+
+
+def dithered(t: float, x: int, y: int) -> float:
+    """Nudge a gradient parameter by the ordered-dither step for this pixel."""
+    return t + ((BAYER[y % 4][x % 4] / 15.0) - 0.5) * DITHER
+
+
+def inside(x: float, y: float, cx: float, cy: float, r: float) -> bool:
+    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+
+def moon_rows() -> list[list[tuple[str, tuple[int, int, int] | None]]]:
+    """Eclipse as a grid of (char, colour) cells; lit crescent on the left, shadow disc on the right."""
+    w, h = MOON_W, MOON_H * 2  # sub-pixel space: x in [0, w), y in [0, h)
+    cx, cy, r = w / 2 - 1, h / 2 - 0.5, h / 2 - 1.5  # lit disc, a cell of margin left for the stars
+    sx, sy, sr = cx + w * 0.29, h / 2 + 0.5, h / 2 + 0.5  # shadow disc: offset right and down, slightly larger
+
+    def shade(x: float, y: float) -> tuple[str, tuple[int, int, int] | None]:
+        lit = inside(x, y, cx, cy, r) and not inside(x, y, sx, sy, sr)
+        shadow = inside(x, y, cx, cy, r) and inside(x, y, sx, sy, sr)
+        if lit:
+            return "", lerp(LIT_HI, LIT_LO, dithered((x - (cx - r)) / (2 * r), int(x), int(y)))
+        if shadow:
+            # Body of the shadow: bright limb where it meets the light, fading into deep shade.
+            t = (x - (sx - sr)) / (2 * sr)
+            color = lerp(SHADOW_LIMB, SHADOW_DEEP, dithered(t * 1.35, int(x), int(y)))
+            edge = sr - math.hypot(x - sx, y - sy)  # sub-pixels inside the shadow's own limb
+            if 0 <= edge < 1.2 and x < sx:  # rim light only on the side facing the crescent
+                color = lerp(color, RIM, 1.0 - edge / 1.2)
+            return "", color
+        return " ", None
+
+    rows = []
+    for row in range(MOON_H):
+        cells = []
+        for x in range(w):
+            ct, cc = shade(x, 2 * row)
+            cb, cbc = shade(x, 2 * row + 1)
+            if cc is not None and cbc is not None:
+                cells.append(("█", lerp(cc, cbc, 0.5)))
+            elif cc is not None:
+                cells.append(("▀", cc))
+            elif cbc is not None:
+                cells.append(("▄", cbc))
             else:
-                row.append('#' if ch != '*' else '*')
-        out.append("".join(row))
-    return out
+                cells.append((" ", None))
+        rows.append(cells)
 
-print("--- brightness preview (#=bright .=shadow) ---")
-for i, row in enumerate(preview(moon_rows)):
-    print("%2d %s" % (i, row))
-print("--- text ---")
-for i, ln in enumerate(text_rows):
-    print("%2d %s" % (i, ln))
-print()
-ncols = set()
-for m in __import__('re').finditer(r'\x1b\[38;2;(\d+);(\d+);(\d+)m', data):
-    ncols.add(m.group(0))
-print('distinct colors:', len(ncols))
+    for sx_, sy_, ch in ((MOON_W - 2, 1, "*"), (0, MOON_H - 3, "·"), (MOON_W - 3, MOON_H - 1, "·")):
+        if rows[sy_][sx_][1] is None:
+            rows[sy_][sx_] = (ch, STAR)
+    return rows
+
+
+def paint_row(cells: list[str], colors: list[tuple[int, int, int] | None]) -> str:
+    """Join per-cell glyphs into one ANSI run per colour change (uncoloured gaps stay plain spaces)."""
+    out: list[str] = []
+    start, prev = 0, colors[0] if colors else None
+    for i in range(1, len(colors) + 1):
+        cur: object = colors[i] if i < len(colors) else object()  # sentinel flushes the final run
+        if cur != prev:
+            segment = "".join(cells[start:i])
+            out.append(fg(prev, segment) if prev is not None else segment)
+            start, prev = i, cur
+    return "".join(out)
+
+
+def name_rows() -> list[str]:
+    """NAME in 5-row block capitals, gradient-painted left to right."""
+    rows = []
+    for band in range(5):
+        glyphs = [FONT[ch][band].ljust(4) + " " for ch in NAME]
+        line = "".join(glyphs).rstrip()
+        cells, colors = [], []
+        for x, ch in enumerate(line):
+            inked = ch == "#"
+            cells.append("█" if inked else " ")
+            colors.append(lerp(NAME_LO, NAME_HI, dithered(x / max(1, len(line) - 1), x, band)) if inked else None)
+        rows.append(paint_row(cells, colors))
+    return rows
+
+
+def version() -> str:
+    match = re.search(r'^version\s*=\s*"([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.MULTILINE)
+    return match.group(1) if match else "0.0.0"
+
+
+def main() -> None:
+    grid = moon_rows()
+    words = name_rows()
+    top = (MOON_H - len(words)) // 2 - 1  # wordmark vertically centred beside the moon, meta line below it
+
+    lines = []
+    for row in range(MOON_H):
+        left = paint_row([c for c, _ in grid[row]], [c for _, c in grid[row]])
+        if top <= row < top + len(words):
+            right = words[row - top]
+        elif row == top + len(words) + 1:
+            right = fg(META, f"v{version()}{{meta}}")
+        else:
+            right = ""
+        lines.append((left + " " * GAP + right).rstrip())
+
+    OUT.write_text("\n".join(lines) + "\n")
+    width = max(len(re.sub(r"\x1b\[[0-9;]*m", "", line)) for line in lines)
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(lines)} rows, {width} cols wide")
+
+
+if __name__ == "__main__":
+    main()

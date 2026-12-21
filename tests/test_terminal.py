@@ -971,5 +971,74 @@ class TestCellLen(unittest.TestCase):
         self.assertEqual(t2._cell_len("\U0001F916: "), 4)  # emoji(2) + ':' + ' '
 
 
+class TestToolCollapse(unittest.TestCase):
+    """Plain tool calls are abbreviated like thinking; ctrl+t shows the whole command."""
+
+    LONG = (
+        "cd /home/bill/src/agent1 && timeout 900 python3 -m pytest tests/ -q 2>&1 | tail -3 "
+        "&& ./venv/bin/ruff check core/ clients/ main.py tests/"
+    )
+
+    def _block(self, **opts) -> t2.Block:
+        args = {"command": self.LONG, **opts}
+        return t2.Block("tool", "", f"run_bash({self.LONG[:200]}...)", t2.STY_TOOL, {"name": "run_bash", "args": args})
+
+    @staticmethod
+    def _text(lines) -> str:
+        return "\n".join("".join(seg for seg, _ in ln) for ln in lines)
+
+    def test_collapsed_by_default_to_one_abbreviated_line(self):
+        lines = t2._block_lines(t2.UIState(), self._block(), 80)
+        self.assertEqual(len(lines), 1)
+        text = self._text(lines)
+        self.assertTrue(text.startswith("run_bash · cd /home/bill/src/agent1"))
+        self.assertNotIn("ruff check", text)  # abbreviated, not the whole command
+        self.assertLessEqual(t2._cell_len(text), 79)
+
+    def test_expand_shows_the_full_command_and_its_options(self):
+        state = t2.UIState()
+        state.show_thinking = True
+        text = self._text(t2._block_lines(state, self._block(bash_timeout_seconds=900), 400))
+        self.assertIn(self.LONG, text)  # nothing lost to truncation
+        self.assertIn("(bash_timeout_seconds=900)", text)
+
+    def test_expand_wraps_long_commands_instead_of_truncating(self):
+        state = t2.UIState()
+        state.show_thinking = True
+        lines = t2._block_lines(state, self._block(), 80)
+        self.assertGreater(len(lines), 1)
+        self.assertIn("ruff check core/ clients/ main.py tests/", " ".join(self._text(lines).split()))
+
+    def test_toggling_back_collapses_again_despite_the_cache(self):
+        state = t2.UIState()
+        block = self._block()
+        self.assertEqual(len(t2._block_lines(state, block, 80)), 1)
+        state.show_thinking = True
+        self.assertGreater(len(t2._block_lines(state, block, 80)), 1)
+        state.show_thinking = False
+        self.assertEqual(len(t2._block_lines(state, block, 80)), 1)
+
+    def test_file_diffs_stay_visible_while_collapsed(self):
+        state = t2.UIState()
+        block = t2.Block(
+            "tool", "", "edit_file(...)", t2.STY_TOOL,
+            {"name": "edit_file", "args": {"file_path": "a.py", "old_string": "x\ny", "new_string": "x\nZ"}},
+        )
+        self.assertFalse(t2._tool_collapsed(block))
+        self.assertIn([("+ Z", t2.STY_DIFF_ADD)], t2._block_lines(state, block, 60))
+
+    def test_block_without_args_falls_back_to_its_raw_text(self):
+        state = t2.UIState()
+        block = t2.Block("tool", "", "list_models()", t2.STY_TOOL)
+        self.assertEqual(t2._block_lines(state, block, 60), [[("list_models()", t2.STY_TOOL)]])
+
+    def test_status_bar_counts_collapsed_tool_calls(self):
+        state = t2.UIState()
+        state.blocks = [self._block(), self._block()]
+        rows = t2.render_frame(state, height=10, width=80)
+        status = next("".join(seg for seg, _ in row) for row in rows if "status:" in "".join(s for s, _ in row))
+        self.assertIn("2 collapsed (ctrl+t)", status)
+
+
 if __name__ == "__main__":
     unittest.main()

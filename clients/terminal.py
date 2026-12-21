@@ -532,6 +532,55 @@ def _tool_call_lines(name: str, args: dict) -> list[list[tuple[str, int]]] | Non
     return [[(header, STY_TOOL)]] + [[seg] for seg in body]
 
 
+_TOOL_PRIMARY_KEYS = ("command", "file_path", "directory", "path", "keyword", "query", "model_name")
+
+
+def _tool_args(block: Block) -> dict | None:
+    args = (block.extra or {}).get("args")
+    return args if isinstance(args, dict) else None
+
+
+def _tool_collapsed(block: Block) -> bool:
+    """Plain tool calls render as one abbreviated line until ctrl+t expands them. File diffs are
+    already a summary of the change, so they stay visible either way."""
+    if block.role != "tool":
+        return False
+    extra = block.extra or {}
+    name, args = extra.get("name", ""), extra.get("args") or {}
+    if name == "edit_file":
+        return False  # always diff-rendered
+    if name == "write_file":
+        return not args.get("content")  # matches _tool_call_lines, which needs the content
+    return True
+
+
+def _tool_summary(block: Block) -> str:
+    """Collapsed one-liner: the tool name plus its most telling argument, whitespace flattened."""
+    name = (block.extra or {}).get("name") or block.raw.split("(")[0].strip()
+    args = _tool_args(block)
+    if not args:
+        return " ".join(block.raw.split())
+    primary = next((str(args[k]) for k in _TOOL_PRIMARY_KEYS if args.get(k)), None)
+    detail = " ".join(primary.split()) if primary else json.dumps(args, ensure_ascii=False)
+    return f"{name} · {detail}"
+
+
+def _tool_detail(block: Block) -> str:
+    """Expanded view: the tool name over its full arguments, never truncated (block.raw is capped upstream)."""
+    args = _tool_args(block)
+    if not args:
+        return block.raw
+    name = (block.extra or {}).get("name", "")
+    if name == "run_bash":
+        body = str(args.get("command", ""))
+        opts = {k: v for k, v in args.items() if k != "command" and v not in (None, "", False)}
+        if opts:
+            body += "\n(" + ", ".join(f"{k}={v!r}" for k, v in opts.items()) + ")"
+    else:
+        body = json.dumps(args, indent=2, ensure_ascii=False)
+    return f"{name}\n{body}" if name else body
+
+
 _SGR_RE = re.compile(r"\x1b\[38;2;(\d+);(\d+);(\d+)m|\x1b\[39m")
 _LOGO_COLORS: dict[tuple[int, int, int], int] = {}
 
@@ -636,6 +685,9 @@ def _block_lines(state: UIState, block: Block, width: int) -> list[list[tuple[st
         text = f"(thinking) (collapsed) {len(block.raw)} chars: {preview}"
         for i, ln in enumerate(wrap_text(text, max(1, width - 3))):
             lines.append([(("  " if i else "") + ln, block.style)])
+    elif block.role == "tool" and _tool_collapsed(block) and not state.show_thinking:
+        # Abbreviated like thinking: one line, ctrl+t shows the full command instead.
+        lines.append([(_truncate_cells(_tool_summary(block), max(1, width - 1)), block.style)])
     else:
         # Usable row width is width-1 cells (the last column is reserved); the
         # first line carries the prefix, continuation lines a 2-cell indent.
@@ -656,7 +708,8 @@ def _block_lines(state: UIState, block: Block, width: int) -> list[list[tuple[st
                     else:
                         lines.append(segs)
             else:
-                wrapped = _wrap_block(block.raw, max(1, width - 1 - _cell_len(block.prefix)), max(1, width - 3))
+                body = _tool_detail(block) if block.role == "tool" else block.raw
+                wrapped = _wrap_block(body, max(1, width - 1 - _cell_len(block.prefix)), max(1, width - 3))
                 for i, ln in enumerate(wrapped):
                     if i == 0 and block.prefix:
                         lines.append([(block.prefix, block.style), (ln, block.style)])
@@ -710,10 +763,9 @@ def render_frame(state: UIState, height: int, width: int) -> list[list[tuple[str
         tok = f" · tokens: {state.tokens}/{cs} ({pct}%)"
     else:
         tok = ""
-    hidden = sum(1 for b in state.blocks if b.role == "thinking") + (
-        1 if state.active is not None and state.active.role == "thinking" else 0
-    )
-    hid = f" · {hidden} thinking collapsed (ctrl+t)" if hidden and not state.show_thinking else ""
+    candidates = list(state.blocks) + ([state.active] if state.active is not None else [])
+    hidden = sum(1 for b in candidates if b.role == "thinking" or _tool_collapsed(b))
+    hid = f" · {hidden} collapsed (ctrl+t)" if hidden and not state.show_thinking else ""
     rows.append([(f"status: {label}{tok}{hid}", STY_STATUS if state.busy else state.status_style)])
 
     # Input block: one row per line (long lines wrap), "> " on the first,
@@ -721,7 +773,7 @@ def render_frame(state: UIState, height: int, width: int) -> list[list[tuple[str
     # viewport shrinks to fit.
     rows.extend(_input_block_rows(input_lines, width))
     if not state.input_buf:
-        rows[-1].append(("  ↑↓ history · drag copies · mid-click pastes · pgup/pgdn scroll · ctrl+c interrupt · ctrl+q quit · ctrl+t show thinking · /help for commands", STY_DIM))
+        rows[-1].append(("  ↑↓ history · drag copies · mid-click pastes · pgup/pgdn scroll · ctrl+c interrupt · ctrl+q quit · ctrl+t expand/collapse · /help for commands", STY_DIM))
     return rows
 
 

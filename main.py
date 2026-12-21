@@ -597,11 +597,19 @@ LOCAL_SKILLS_DIR = config.local_dir("local_skills")
 LOGO_FILE = config.PACKAGE_ROOT / "assets" / "logo.txt"
 
 
+def _logo_meta() -> str:
+    """Suffix for the logo's metadata line: ' · <model> · <n>k ctx' for whatever is known yet."""
+    parts = [CURRENT_MODEL, f"{CONTEXT_SIZE // 1000}k ctx" if CONTEXT_SIZE else ""]
+    joined = " · ".join(p for p in parts if p)
+    return f" · {joined}" if joined else ""
+
+
 def _load_logo() -> str | None:
     try:
-        return LOGO_FILE.read_text().rstrip("\n")
+        text = LOGO_FILE.read_text().rstrip("\n")
     except OSError:
         return None
+    return text.replace("{meta}", _logo_meta())  # the artwork's metadata line, see scripts/gen_logo.py
 
 
 # ---------------------------------------------------------------------------
@@ -949,6 +957,15 @@ async def _wait_interrupt(user_id: UserID) -> None:
         await asyncio.sleep(0.1)
 
 
+def _persist(session_id: SessionID, messages: list[Message]) -> None:
+    """Flush history to disk. Called after every tool batch and when a turn ends for any reason,
+    so quitting or crashing mid-turn cannot lose the commands that already ran."""
+    try:
+        write_conversation(session_id, messages)
+    except Exception as e:
+        logger.warning(f"Could not persist conversation {session_id}: {e!r}")
+
+
 async def run_tool_loop(base_url: str, user_id: UserID, messages: list[Message], session_id: SessionID) -> str:
     """Stream messages, handle tool calls in a loop, return final text."""
     max_calls = 200
@@ -1008,6 +1025,7 @@ async def run_tool_loop(base_url: str, user_id: UserID, messages: list[Message],
             stamped = tm.copy()
             stamped["timestamp"] = datetime.now().isoformat()
             messages.append(stamped)
+        _persist(session_id, messages)  # keep the commands that ran, even if the turn never finishes
 
         if user_id in bus.interrupted:
             # Interrupted mid-tool: the results above keep the history valid (one per call).
@@ -1024,6 +1042,7 @@ async def run_tool_loop(base_url: str, user_id: UserID, messages: list[Message],
 async def handle_message(user_input: str, base_url: str, user_id: UserID, session_id: SessionID, msg_id: str) -> None:
     """Handle a user message event: append it, run the tool loop, emit the reply."""
     compacted_size: int | None = None
+    messages: list[Message] | None = None
     try:
         messages = get_user_messages(user_id)
         # Add timestamp when user types the message
@@ -1044,8 +1063,10 @@ async def handle_message(user_input: str, base_url: str, user_id: UserID, sessio
                 logger.info(f"Context size is {size} of {CONTEXT_SIZE}")
                 compacted_size = size
 
-        write_conversation(session_id, messages)
     finally:
+        # Runs on cancellation too (ctrl+q, task teardown), so whatever the turn appended survives.
+        if messages is not None:
+            _persist(session_id, messages)
         bus.outbound.put_nowait(TurnDone(msg_id))
         if compacted_size is not None:
             bus.outbound.put_nowait(CompactionDone(user_id, compacted_size))

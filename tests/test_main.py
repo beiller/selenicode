@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import pathlib
+import re
 import sys
 import tempfile
 import types
@@ -1235,6 +1237,113 @@ class TestContextSizeFollowsModelSwitch(unittest.TestCase):
         infos = [e.text for e in out["events"] if isinstance(e, bus_mod.Token) and e.role == "info"]
         self.assertTrue(any("re-checking context size" in t for t in infos))
         self.assertTrue(any("512000" in t for t in infos), infos)
+
+
+class TestLogo(unittest.TestCase):
+    """assets/logo.txt holds a {meta} placeholder that _load_logo() fills with runtime info."""
+
+    SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+    def _logo(self, text: str, model: str = "", ctx: int | None = None) -> str | None:
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "logo.txt"
+            path.write_text(text)
+            with mock.patch.object(main, "LOGO_FILE", path), mock.patch.object(main, "CURRENT_MODEL", model), (
+                mock.patch.object(main, "CONTEXT_SIZE", ctx)
+            ):
+                return main._load_logo()
+
+    def test_meta_placeholder_is_filled(self):
+        self.assertEqual(self._logo("ART{meta}", "qwen4", 512000), "ART · qwen4 · 512k ctx")
+
+    def test_meta_lists_only_what_is_known(self):
+        self.assertEqual(self._logo("ART{meta}", "", None), "ART")  # no dangling separator
+        self.assertEqual(self._logo("ART{meta}", "flashnext", None), "ART · flashnext")
+
+    def test_missing_logo_file_returns_none(self):
+        with mock.patch.object(main, "LOGO_FILE", pathlib.Path("/nonexistent/logo.txt")):
+            self.assertIsNone(main._load_logo())
+
+    def test_shipped_artwork_is_substituted_and_fits_80_columns(self):
+        text = main._load_logo()
+        self.assertIsNotNone(text)
+        self.assertNotIn("{meta}", text)
+        lines = text.split("\n")
+        self.assertLessEqual(max(len(self.SGR.sub("", ln)) for ln in lines), 78, "logo would wrap")
+        self.assertLessEqual(len(lines), 16, "logo is too tall for the startup screen")
+
+
+class TestHistoryPersistence(unittest.TestCase):
+    """Quitting or crashing mid-turn must not lose the commands that already ran."""
+
+    def _assistant(self, with_tools: bool) -> dict:
+        msg = {"role": "assistant", "content": None if with_tools else "done"}
+        if with_tools:
+            msg["tool_calls"] = [
+                {"id": "call_0", "type": "function", "function": {"name": "run_bash", "arguments": "{}"}}
+            ]
+        return msg
+
+    def test_run_tool_loop_writes_after_each_tool_batch(self):
+        snapshots: list[list] = []
+        rounds = {"n": 0}
+
+        async def fake_consume(chunks, user_id, emit_fn, interrupted):
+            rounds["n"] += 1
+            return self._assistant(with_tools=rounds["n"] == 1), None
+
+        async def fake_tool() -> str:
+            return '{"stdout": "ok", "returncode": 0}'
+
+        async def scenario():
+            b = bus_mod.Bus()
+            b.bind()
+            with mock.patch.object(main, "bus", b), \
+                 mock.patch.object(main, "get_tools", lambda: ([], {"run_bash": fake_tool})), \
+                 mock.patch.object(main, "stream_chat_completion", lambda *a, **k: None), \
+                 mock.patch.object(main, "consume_stream", fake_consume), \
+                 mock.patch.object(main, "effective_context_size", lambda uid, msgs: 0), \
+                 mock.patch.object(main, "CONTEXT_SIZE", 16384), \
+                 mock.patch.object(
+                     main, "write_conversation", lambda sid, msgs: snapshots.append(json.loads(json.dumps(msgs)))
+                 ):
+                await main.run_tool_loop("http://x", "u1", [{"role": "user", "content": "hi"}], "sess")
+
+        asyncio.run(scenario())
+        # the batch hit disk before the turn finished: a snapshot that has the tool result but no final reply
+        self.assertTrue(
+            any([m["role"] for m in snap] == ["user", "assistant", "tool"] for snap in snapshots), snapshots
+        )
+
+    def test_handle_message_persists_when_the_turn_is_cancelled(self):
+        written: list[list] = []
+        b = bus_mod.Bus()
+
+        async def cancelled_loop(base_url, user_id, messages, session_id):
+            messages.append({"role": "assistant", "content": "partial"})
+            raise asyncio.CancelledError
+
+        async def scenario():
+            b.bind()
+            with mock.patch.object(main, "bus", b), \
+                 mock.patch.object(main, "run_tool_loop", cancelled_loop), \
+                 mock.patch.object(main, "get_user_messages", lambda uid: []), \
+                 mock.patch.object(
+                     main, "write_conversation", lambda sid, msgs: written.append(json.loads(json.dumps(msgs)))
+                 ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await main.handle_message("hi", "http://x", "u1", "sess", "m1")
+
+        asyncio.run(scenario())
+        self.assertTrue(any(m["role"] == "assistant" and m["content"] == "partial" for snap in written for m in snap))
+        self.assertIsInstance(b.outbound.get_nowait(), bus_mod.TurnDone)  # the turn still closes cleanly
+
+    def test_persist_swallows_write_errors(self):
+        with self.assertLogs(level="WARNING") as logs, mock.patch.object(
+            main, "write_conversation", side_effect=OSError("disk full")
+        ):
+            main._persist("sess", [{"role": "user", "content": "hi"}])  # must not raise into the turn
+        self.assertTrue(any("sess" in line for line in logs.output))
 
 
 if __name__ == "__main__":

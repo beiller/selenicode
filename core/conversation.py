@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 from typing import List
 
@@ -43,8 +44,13 @@ def archive_conversation(session_id: str, messages: List[Message]) -> str:
 
 
 def write_conversation(session_id: str, messages: List[Message]) -> None:
-    with open(CONVERSATION_DIR / f"{session_id}.json", "w") as fh:
+    """Persist a session atomically: truncating in place would leave unparseable JSON behind if
+    the process dies mid-write, and history is now written after every tool call."""
+    path = CONVERSATION_DIR / f"{session_id}.json"
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as fh:
         json.dump(messages, fh)
+    os.replace(tmp, path)
 
 
 def read_conversation(session_id: str) -> List[Message]:

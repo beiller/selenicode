@@ -3,6 +3,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -33,6 +34,34 @@ class TestArchiveConversation(unittest.TestCase):
                 conversation.CONVERSATION_DIR = old
         self.assertIn("[image: /x.png]", text)
         self.assertIn("Image loaded from /x.png (image/png)", text)
+
+
+class TestWriteConversation(unittest.TestCase):
+    """History is written after every tool call, so a failure mid-write must not corrupt the session."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_dir = conversation.CONVERSATION_DIR
+        conversation.CONVERSATION_DIR = pathlib.Path(self._tmp.name)
+
+    def tearDown(self):
+        conversation.CONVERSATION_DIR = self._old_dir
+        self._tmp.cleanup()
+
+    def _path(self, name: str = "sess1") -> pathlib.Path:
+        return conversation.CONVERSATION_DIR / f"{name}.json"
+
+    def test_roundtrip_leaves_no_temp_file_behind(self):
+        conversation.write_conversation("sess1", [{"role": "user", "content": "hi"}])
+        self.assertEqual(conversation.read_conversation("sess1"), [{"role": "user", "content": "hi"}])
+        self.assertFalse(self._path().with_name("sess1.json.tmp").exists())
+
+    def test_failed_write_keeps_the_previous_session_intact(self):
+        conversation.write_conversation("sess1", [{"role": "user", "content": "first"}])
+        with mock.patch.object(conversation.json, "dump", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                conversation.write_conversation("sess1", [{"role": "user", "content": "second"}])
+        self.assertEqual(conversation.read_conversation("sess1"), [{"role": "user", "content": "first"}])
 
 
 if __name__ == "__main__":
